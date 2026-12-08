@@ -1,5 +1,6 @@
 """Shared structured evidence validation, rendering, and bounded generation."""
 
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -7,16 +8,41 @@ from collections.abc import Callable
 
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.prompt_values import ChatPromptValue
-from langchain_core.runnables import Runnable, RunnableBinding
+from langchain_core.runnables import Runnable, RunnableBinding, RunnableLambda
 from langchain_ollama import ChatOllama
 from ollama import ResponseError
 
-from app_logging import LOGGER
+from app_logging import LOGGER, model_capture_settings
 from chatbot_tech_doc import ModelOutputError, clean_deepseek_output, logged_runnable
 from document_library import DocumentQueryError
 from document_progress import model_name, report_progress
 
 MAX_PROMPT_BYTES = 6000
+
+
+def invoke_with_deadline(
+    model: RunnableBinding, prompt: ChatPromptValue, seconds: float, *,
+    log_prompts: bool = False, operation: str = "Synthesis model request",
+):
+    """Cancel the entire Ollama stream at the deadline, not just idle reads."""
+    if not isinstance(model.bound, ChatOllama):
+        raise TypeError("Synthesis deadlines require an Ollama model.")
+    client_config = model.bound.model_dump()
+    if log_prompts:
+        client_config = model_capture_settings(client_config, operation)
+
+    async def invoke():
+        deadline = asyncio.get_running_loop().time() + seconds
+        client = ChatOllama.model_validate(client_config)
+        bounded_model = model.model_copy(update={"bound": client})
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await bounded_model.ainvoke(prompt)
+        finally:
+            await client._async_client.close()
+            client._client.close()
+
+    return asyncio.run(invoke())
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -25,9 +51,12 @@ OUTPUT_SCHEMA = {
         "findings": {"type": "array", "maxItems": 3, "items": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "minLength": 1, "maxLength": 350},
                 "citations": {"type": "array", "minItems": 1, "maxItems": 12,
+                              "description": "Numeric source labels supporting this finding, e.g. [1, 2].",
                               "items": {"type": "integer"}},
+                "text": {"type": "string", "minLength": 1, "maxLength": 350,
+                         "pattern": r"^[^\[\]]+$",
+                         "description": "Supported finding, without inline citation markers. Preserve source date notation."},
             },
             "required": ["text", "citations"], "additionalProperties": False,
         }},
@@ -84,6 +113,38 @@ class SynthesisValidationError(DocumentQueryError):
 class SynthesisTruncatedError(DocumentQueryError):
     """A model response was cut off at its output-token limit."""
 
+class SynthesisRetryError(DocumentQueryError):
+    """Validation still failed after the corrective retry."""
+
+
+def finding_retry_feedback(text: str, max_findings: int) -> str:
+    """Describe structural violations without copying model-generated content."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(value, dict) or not isinstance(value.get("findings"), list):
+        return ""
+    findings = value["findings"]
+    feedback = []
+    if len(findings) > max_findings:
+        feedback.append(f"Returned {len(findings)} findings; maximum {max_findings}.")
+    missing = sum(
+        isinstance(finding, dict) and (
+            not isinstance(finding.get("citations"), list) or not finding["citations"]
+        ) for finding in findings
+    )
+    if missing:
+        feedback.append(
+            f"{missing} findings lack nonempty citation arrays; null citations are forbidden."
+        )
+    if feedback:
+        feedback.append(
+            "Consolidate supported findings within the limit. Omit unsupported claims; "
+            "never invent citations."
+        )
+    return " ".join(feedback)
+
 def parse_findings(
     text: str, allowed: set[int], max_chars: int, *, max_findings: int = 3,
 ) -> str:
@@ -129,8 +190,10 @@ def parse_findings(
 
 CALENDAR_DATE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}\b|"
-    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)"
-    r"\s+\d{1,2},?\s+\d{4}\b", re.IGNORECASE,
+    r"\b\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})\b|"
+    r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+\d{1,2},?\s+\d{4}\b", re.IGNORECASE,
 )
 
 
@@ -138,15 +201,32 @@ def calendar_dates(text: str) -> set[str]:
     dates = set()
     for match in CALENDAR_DATE.finditer(text):
         value = match.group()
-        if value[0].isdigit():
-            dates.add(value)
-        else:
-            try:
+        try:
+            if "/" in value:
+                first, second, year = value.split("/")
+                a, b = int(first), int(second)
+                if len(year) == 4 and (a > 12 or b > 12):
+                    month, day = (b, a) if a > 12 else (a, b)
+                    dates.add(datetime(int(year), month, day).date().isoformat())
+                else:
+                    # Do not infer locale or century for ambiguous numeric dates.
+                    month, day = (b, a) if a > 12 else (a, b)
+                    datetime(2000 if len(year) == 2 else int(year), month, day)
+                    dates.add(f"numeric:{a}/{b}/{year}")
+            elif value[0].isdigit():
+                dates.add(datetime.strptime(value, "%Y-%m-%d").date().isoformat())
+            else:
+                normalized = " ".join(value.replace(",", "").replace(".", "").split())
+                month, day, year = normalized.split()
+                month_number = (
+                    "jan", "feb", "mar", "apr", "may", "jun",
+                    "jul", "aug", "sep", "oct", "nov", "dec",
+                ).index(month[:3].lower()) + 1
                 dates.add(datetime.strptime(
-                    " ".join(value.replace(",", "").split()), "%B %d %Y",
+                    f"{year}-{month_number}-{day}", "%Y-%m-%d",
                 ).date().isoformat())
-            except ValueError as error:
-                raise SynthesisValidationError("invalid_calendar_date") from error
+        except ValueError as error:
+            raise SynthesisValidationError("invalid_calendar_date") from error
     return dates
 
 
@@ -170,6 +250,11 @@ INFORMATION_ABSENCE = re.compile(
     r"[^.!?\n]{0,20}\b(?:available|found)\b|"
     r"\bdoes\s+not\s+(?:(?:explicitly|clearly|directly)\s+)?"
     r"(?:record|provide|specify|state|list|mention)\b", re.IGNORECASE,
+)
+CONDITIONAL_OBLIGATION = re.compile(
+    r"\b(?:that|which)\s+(?:is|are)\s+not\s+"
+    r"(?:(?:explicitly|clearly|directly)\s+)?(?:specified|listed|documented)\s+"
+    r"(?=(?:must|shall|requires?|needs?)\b)", re.IGNORECASE,
 )
 LOCAL_SCOPE = re.compile(
     r"\b(?:field|section|block|passages?|addendum|clause)\b|\bsupplied evidence\b|"
@@ -217,7 +302,7 @@ def parse_focused_findings(text: str, evidence: list[dict], max_chars: int) -> s
     for finding in value["findings"]:
         # Selected passages cannot establish document-wide absence of information.
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", finding["text"]):
-            if INFORMATION_ABSENCE.search(sentence) and (
+            if INFORMATION_ABSENCE.search(CONDITIONAL_OBLIGATION.sub("", sentence)) and (
                 GLOBAL_SCOPE.search(sentence) or (
                     not LOCAL_SCOPE.search(sentence)
                     and not any(" ".join(sentence.split()) in " ".join(sources[label].split())
@@ -237,6 +322,10 @@ def generate(
     reject_reasoning: bool = False,
     response_parser: Callable[[str], str] | None = None,
     truncated_retry_model: Runnable | None = None,
+    remaining_seconds: Callable[[], float] | None = None,
+    log_prompts: bool = False,
+    truncation_fallback_model: Runnable | None = None,
+    request_timeout_seconds: float | None = None,
 ) -> str:
     if len(prompt.to_string().encode("utf-8")) > max_prompt_bytes:
         raise DocumentQueryError(f"{operation} request exceeds prompt budget.")
@@ -249,7 +338,52 @@ def generate(
         LOGGER.debug("%s generation stage=%s batch=%s attempt=%d allowed_citations=%d",
                      operation, stage, batch, attempt, len(allowed))
         try:
-            response = logged_runnable(f"{operation} model request", model).invoke(prompt)
+            request_model = model
+            capture_in_deadline = False
+            if ((remaining_seconds is not None or request_timeout_seconds is not None)
+                    and isinstance(model, RunnableBinding)
+                    and isinstance(model.bound, ChatOllama)):
+                if remaining_seconds is not None:
+                    seconds = remaining_seconds()
+                else:
+                    assert request_timeout_seconds is not None
+                    seconds = request_timeout_seconds
+                bounded_model = model
+                capture_in_deadline = True
+
+                def invoke_request(value: ChatPromptValue):
+                    if log_prompts:
+                        return invoke_with_deadline(
+                            bounded_model, value, seconds, log_prompts=True,
+                            operation=f"{operation} stage={stage} batch={batch} attempt={attempt}",
+                        )
+                    return invoke_with_deadline(bounded_model, value, seconds)
+
+                request_model = RunnableLambda(invoke_request)
+            response = logged_runnable(
+                f"{operation} model request stage={stage} batch={batch} attempt={attempt}",
+                request_model, log_prompts=log_prompts and not capture_in_deadline,
+            ).invoke(prompt)
+        except TimeoutError as error:
+            if remaining_seconds is None:
+                LOGGER.warning("%s request deadline reached stage=%s batch=%s attempt=%d",
+                               operation, stage, batch, attempt)
+                if attempt == 1 and truncation_fallback_model is not None:
+                    model = truncation_fallback_model
+                    stats["fallback_used"] = 1
+                    LOGGER.warning("%s recovery reason=deadline model=%s",
+                                   operation, model_name(model))
+                    continue
+                raise DocumentQueryError(
+                    f"{operation} model request deadline reached after {stats['requests']} "
+                    "request(s). No completed result published."
+                ) from error
+            LOGGER.warning("%s request exceeded remaining synthesis time stage=%s batch=%s",
+                           operation, stage, batch)
+            raise DocumentQueryError(
+                "Synthesis time budget reached during model request. No completed result "
+                "published. Rerun the identical request to resume validated checkpoints."
+            ) from error
         except ResponseError as error:
             LOGGER.warning("%s service failure stage=%s batch=%s attempt=%d status=%d",
                            operation, stage, batch, attempt, error.status_code)
@@ -302,28 +436,40 @@ def generate(
                     f"{operation} output was truncated stage={stage} batch={batch}."
                 ) from error
             if attempt == 2:
-                raise DocumentQueryError(
+                raise SynthesisRetryError(
                     f"{operation} validation failed stage={stage} batch={batch} "
                     f"reason={error} after one corrective retry. No completed result published."
                 ) from error
-            if str(error) == "truncated_output" and truncated_retry_model is not None:
+            if str(error) == "truncated_output" and truncation_fallback_model is not None:
+                model = truncation_fallback_model
+                stats["fallback_used"] = 1
+                LOGGER.warning("%s recovery reason=truncated_output model=%s",
+                               operation, model_name(model))
+            elif truncated_retry_model is not None:
                 model = truncated_retry_model
                 LOGGER.info("%s corrective retry uses extended output budget", operation)
             messages = prompt.to_messages()
             correction = (
                 f"\nCorrective retry: previous response rejected reason={error}. "
                 "Return schema-valid JSON only; no inline citations. "
-                "Use only exact source IDs supplied in this batch or its cited notes. "
-                "If no relevant evidence exists in this batch, use "
-                f'status="no_relevant_evidence", findings=[]. Keep the total rendered '
-                f"text and citations below {max_chars} characters; prefer fewer, shorter findings."
+                "Use only supplied source IDs. "
+                "Copy dates verbatim, including numeric notation and omitted years; never expand dates. "
+                'Only if this batch has no relevant evidence, use status="no_relevant_evidence", '
+                f"findings=[]. Keep rendered text and citations below {max_chars} characters; "
+                "prefer fewer, shorter findings."
             )
+            if not reject_reasoning and str(error) in ("invalid_schema", "missing_citations"):
+                feedback = finding_retry_feedback(response.text, max_findings)
+                if feedback:
+                    LOGGER.warning("%s validation details stage=%s batch=%s attempt=%d %s",
+                                   operation, stage, batch, attempt, feedback)
+                    correction += " " + feedback
             if str(error) == "missing_citations":
                 correction += " Keep supported findings; remove uncited findings, not all relevant evidence."
             if str(error) == "date_not_in_cited_sources":
                 correction += (
-                    " A date is missing from its cited passages. Keep the stated dates, but cite "
-                    "the passage labels containing those exact dates, not another topic's labels."
+                    " Recheck dates AND citations. Use only supported dates in their original "
+                    "source notation; cite their passages. Remove unsupported dates; do not guess."
                 )
             if str(error) == "missing_support_references":
                 correction += " Select supplied integer source labels in support; do not copy or generate quotes."

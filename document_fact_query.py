@@ -64,7 +64,10 @@ def catalogue_token(records: list[dict]) -> str:
     ).encode()).hexdigest()
 
 
-def propose_fact_query(question: str, records: list[dict], planner: Runnable) -> FactProposal:
+def propose_fact_query(
+    question: str, records: list[dict], planner: Runnable, *,
+    log_prompts: bool = False,
+) -> FactProposal:
     unsupported = (
         (r"\b(?:annualiz\w*|annualis\w*|convert\w*|conversion|exchange\s+rate)\b",
          "Conversions and annualization are unsupported. Which unchanged fact values should be queried?"),
@@ -101,7 +104,9 @@ def propose_fact_query(question: str, records: list[dict], planner: Runnable) ->
         planner = planner.model_copy(update={
             "format": schema, "reasoning": False, "num_predict": 4096,
         })
-    response = logged_runnable("Typed fact query planner", planner).invoke(prompt)
+    response = logged_runnable(
+        "Typed fact query planner", planner, log_prompts=log_prompts,
+    ).invoke(prompt)
     if (not isinstance(response, AIMessage) or response.response_metadata.get("done_reason") == "length"
             or len(response.text) > 12000):
         raise DocumentQueryError("Fact planner returned invalid or truncated output; no calculation performed.")

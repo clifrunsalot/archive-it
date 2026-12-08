@@ -195,13 +195,28 @@ Ranking preferences:
 
 1. Exact punctuated identifiers, such as `ZX-789`.
 2. Term-date evidence for date questions.
-3. Matching field headings for questions beginning with what/which/who/where.
-4. Remaining keyword and semantic candidates.
+3. Complete multiword field headings whose terms all match the question,
+   plus their immediate overlapping continuation. For example, `SECURITY
+   DEPOSIT` retains the following amount even when a chunk boundary splits
+   the heading from the value. Single generic headings do not receive this boost.
+   Multi-query merging retains that continuation before preferring different
+   pages; page diversity must not separate the field name from its value.
+4. Passages matching at least two specific question terms and at least 60%
+   of those terms. Specific terms occur in the source and appear in at most
+   one quarter of scoped passages (or one passage for small scopes). Query
+   wording absent from the source does not dilute coverage. This prevents
+   generic headings from displacing clauses matching short topics such as
+   "excessive noise" as well as more detailed questions.
+   Generic question wording such as "say about" is excluded from term matching.
+5. Matching field headings for questions beginning with what/which/who/where.
+6. Remaining keyword and semantic candidates.
 
 The field-heading heuristic:
 
 - Prefers a `Supplier:` contact block over an incidental supplier mention.
 - Normalizes basic plurals, such as `UTILITY` and "utilities".
+- Matches regular `-es` plurals such as "dishes" to "dish" and "addresses"
+  to "address".
 - Removes straight or curly possessive suffixes.
 - Gives uncommon heading terms more weight than repeated generic terms.
 - Accounts for heading length. `LANDLORD:` beats a partial match such as
@@ -283,6 +298,9 @@ Validation rules:
   insufficient-evidence status.
 - Permit verbatim supported negative rules, such as "No warranty is provided",
   unless they assert document-wide absence.
+- Treat conditional obligations such as "methods that are not specified must
+  be preapproved" as rules, not missing-information claims. Other absence
+  claims in the same finding still undergo the scope check.
 - Require conflict conclusions to cite all used passages and retain uncertainty
   about precedence.
 - Keep named lists together where practical, rather than repeating one finding
@@ -305,15 +323,30 @@ a wording heuristic, not a semantic checker.
 #### Reasoning and retry behavior
 
 - Ollama receives the JSON schema through the API, not repeated in prose.
-- DeepSeek-R1 uses explicit reasoning extraction. Reasoning is never displayed
-  or logged, but shares the output-token budget.
+- DeepSeek-R1 uses explicit reasoning extraction. Reasoning is not displayed
+  and shares the output-token budget. Per-query JSON capture includes it only
+  when explicitly enabled.
 - Other focused models request disabled thinking.
 - First requests normally use 2048 output tokens.
-- If a DeepSeek-R1 response truncates, its single retry uses 4096 tokens, or a
-  larger configured limit.
-- Other models and other validation failures do not receive that increase.
+- Focused Ollama answers have a 180-second wall-clock deadline per model call,
+  including the entire stream, not just idle reads.
+- If a focused DeepSeek-R1 answer is truncated or reaches that deadline, its
+  single retry uses the installed Qwen rewrite model with thinking disabled and
+  2048 output tokens. It uses the same evidence, schema, and validation; this
+  is not permission to publish truncated text or unchecked fallback output.
+- Recovery is disclosed in the answer and `answer_model_fallback` coverage.
+  Logs identify the recovery reason and model. Capture opt-in also applies to
+  the fallback. If recovery fails, the operation returns an explicit error.
+- Other DeepSeek validation failures retain the 4096-token corrective retry,
+  or a larger configured limit.
+- Other models do not receive that increase.
 - Transient local server errors share the same retry allowance.
-- There is no third call, silent model fallback, or mutation of client defaults.
+- There is no third call within focused answer generation, silent model fallback,
+  or mutation of client defaults.
+- Focused retrieval retains the original question when a rewrite only adds terms
+  to it. Otherwise it searches both original and rewritten variants, so extra
+  planner wording cannot entirely replace the original search. Existing broad
+  multi-facet expansion remains unchanged.
 
 DeepSeek can still exhaust its budget or take longer than Qwen. Earlier local
 probes found that disabling thinking was unreliable; a 512-token schema probe
@@ -342,6 +375,12 @@ The planner uses Qwen with thinking disabled, schema-constrained JSON, and a
 bounded generation budget. `--planner-model` is independent of the answer
 `--model`.
 
+Focused responsible-party questions such as "Who is liable for damages caused
+by mold?" use passage retrieval, not whole-document synthesis, even if the
+planner proposes a summary. Explicit summary, overview, and exhaustive requests
+retain their planned behavior. Named-section liability questions retain the
+cited source-excerpt behavior described below.
+
 ```bash
 # Inspect a proposal without searching or generating an answer
 .venv/bin/python document_library.py plan 'What is the monthly rent? Answer as an ASCII table.' --document DOCUMENT_ID
@@ -353,7 +392,25 @@ bounded generation budget. `--planner-model` is independent of the answer
 # Start an interactive personal-document session
 .venv/bin/python document_library.py chat --document DOCUMENT_ID
 .venv/bin/python document_library.py chat --model qwen3.5:4b
+
+# Start the local browser interface
+.venv/bin/python document_library.py web
 ```
+
+The browser UI uses the same local catalogue, retrieval, planning, and synthesis
+services. Select documents from the multi-select list; the action, answer model,
+and output format are dropdowns, while each query remains free text. Each new
+request clears the previous displayed response; the question session remains open.
+HTTP connections are handled independently and closed after each response, so
+idle browser connections and long model queries do not block page loading in
+another browser. Idle connections time out after 30 seconds. Queries remain
+serialized to protect the shared session; an overlapping query receives HTTP
+409 with a message to retry after the active query finishes. Client disconnects
+are logged without a server traceback and do not cancel an already running model request.
+Response text and coverage details wrap within the result area, including long
+source paths. Index documents before searching or asking. The web server binds only to
+`127.0.0.1`, rejects cross-origin requests, and provides no upload or remote
+access endpoint.
 
 | Request | Handling |
 | --- | --- |
@@ -475,13 +532,34 @@ Limits and coverage:
 
 #### Budgets, progress, and resuming
 
+For summaries of a named section, quote its heading, for example
+`What are the main points in the addendum 'Electric Vehicle Charging Stations'?`
+The UI, planned queries, and direct summary commands resolve that heading before
+packing evidence. Contents listings are excluded; continuation/signature pages
+remain in scope until the next document heading. Select exactly one document.
+Missing or ambiguous headings fail explicitly instead of falling back to a
+whole-document summary. Coverage reports `summary_scope=named_section`,
+`all_scoped_text_processed=true`, and `all_extracted_text_processed=false`.
+Heading recognition depends on extracted structure; it does not prove that the
+original document's section boundaries were preserved perfectly.
+
+Questions about requirements, rules, instructions, or stated liabilities in a
+named section return the scoped extracted text verbatim, with source citations,
+rather than a model summary. Signature blocks are excluded so relevant clauses
+remain visible without unrelated signer details.
+
 Override direct-command budgets when needed:
 
 ```bash
 .venv/bin/python document_library.py summarize 'Summarize the rent terms.' --document DOCUMENT_ID --model qwen3.5:4b --max-seconds 600 --max-calls 80
 ```
 
-- Budgets are checked before each call. They do not interrupt a call in progress.
+- Call budgets are checked before each request. Ollama synthesis requests also
+  have a cancellable deadline covering the entire streaming response, using the
+  invocation's remaining time budget, including active reasoning/token streams.
+  Deadline cancellation closes the request's private clients without modifying
+  shared clients. Non-Ollama runnables are checked between calls and on return;
+  their synchronous execution cannot be interrupted by this deadline.
 - Budget failures publish no partial answer.
 - Progress goes to the application log. Workspace heartbeats also use stderr,
   leaving direct-command prose/CSV output clean.
@@ -514,14 +592,35 @@ Checkpoint rules:
 - Reject truncation, excessive size, missing citations, and out-of-batch labels.
 - Final answers must cite every selected document.
 - Returned citations resolve to original passages, not just generated notes.
+- Model-facing synthesis evidence omits location counters to avoid confusing
+  line/page/offset numbers with citation IDs. Original evidence retains complete
+  locations for source inspection. Findings select citation labels before text;
+  prompts explicitly preserve conflicts and document-precedence uncertainty.
 - Intermediate notes carry separate text and citation arrays. Inline citation
-  markers in model finding text remain invalid.
+  markers in model finding text remain invalid. The summary schema excludes
+  square brackets from finding text so citation markers cannot be generated there;
+  citations belong in the separate numeric array.
 - A `no_relevant_evidence` batch preserves reviewed references without asserting
   absence from the original.
 - Invalid output gets one corrective retry using fixed diagnostics, not echoed
-  rejected text.
-- A second failure stops processing. Failed generations are not cached.
-- DeepSeek truncation retries use the focused-answer 4096-token policy.
+  rejected text. Finding-count and missing-citation violations include numeric
+  diagnostics and instructions to consolidate supported findings without inventing citations.
+- After a second schema or missing-citation failure in summary/comparison input
+  notes, multi-passage batches split in half and each half is validated separately.
+  Truncated multi-passage input batches split immediately instead of spending a
+  second request on the same input with an increased token allowance.
+  Splitting stops at a single passage and remains subject to the existing call/time
+  budgets. Invalid single-passage results, reductions, and final answers fail
+  explicitly. Failed generations are not cached; validated sub-batches can resume.
+- DeepSeek validation retries on single-passage input, reductions, and final
+  answers use at least 4096 output tokens (without reducing a larger configured
+  budget). Multi-passage input retries keep the original allowance and split on
+  truncation. All retries remain subject to the invocation deadline.
+- Dates are checked against each finding's cited passages. Full and abbreviated
+  month names and unambiguous numeric dates are normalized. Ambiguous slash
+  dates retain their numeric notation; locale and two-digit centuries are not
+  inferred. Summary prompts require original date notation. Corrective requests
+  recheck both dates and citations rather than assuming the date is correct.
 - HTTP 500/502/503/504 and in-stream status `-1` errors share the same retry
   allowance. Other service errors stop immediately.
 - Service retries keep the original prompt. Logs include status/stage, not
@@ -529,6 +628,47 @@ Checkpoint rules:
 - Source changes invalidate the result.
 - Failed requests do not replace successful chat context.
 - Format-only follow-ups reuse results with version checks.
+
+#### Optional local MedGemma model
+
+`document_library.py install-medical-model --accept-terms` downloads the fixed
+community Ollama tag `dcarrascosa/medgemma-1.5-4b-it:Q4_K_M` after explicit
+acceptance of the [HAI-DEF terms](https://developers.google.com/health-ai-developer-foundations/terms).
+The upstream model is Google's MedGemma 1.5 4B instruction-tuned model; Google
+does not publish this Ollama conversion. No document text is sent during download.
+The reviewed manifest digest is
+`b90601f010eca1fcebd05d046f969cee6cfb08c0e99cafd14d081f3d92f9700b`
+(approximately 3.3 GB). A missing model or changed digest stops medical client
+creation with an actionable error, never a silent replacement or download.
+The pin identifies the reviewed artifact, not a guarantee of clinical safety.
+
+Choose the exact tag with `--model` in CLI/workspace or in the browser model
+selector. Selection is explicit, not filename-based. MedGemma uses the existing
+loopback service with proxies disabled, 8192 context tokens, 2048 output tokens,
+thinking disabled and `keep_alive=0` to unload after each generation. Other
+model defaults are unchanged. Medical ask/chat planning verifies that the
+planner, answer and embedding clients use the loopback service and rejects
+cloud-backed aliases using Ollama model metadata. Enumeration in a medical
+session uses MedGemma; the broad-terms alternate-answer fallback is disabled.
+No model history is supplied as evidence.
+
+Focused, summary, comparison and enumeration prompts carry medical document
+guidance. The guidance is included when measuring prompt/batch budgets and in
+synthesis checkpoint keys. It requires original values, units, inequalities,
+reference ranges, report flags, specimen/collection dates and uncertainty; it
+prohibits invented fields, diagnoses, treatment recommendations and calculated
+clinical values. Existing citation/schema validation remains in place. This is
+prompt guidance, not deterministic validation of medical facts. Coverage marks
+`medical_review=true` and `clinical_accuracy_verified=false`; rendered formats
+include a clinician-review notice. Only extracted text/OCR is passed to MedGemma,
+not original PDFs or images. Structured lab-result schema validation and
+clinical evaluation remain future work.
+
+All query models remain local by default. This integration does not modify
+global Ollama cloud settings or firewall rules; disable cloud features in the
+server configuration and enforce network egress restrictions for stronger
+isolation. Model installation requires internet access. Catalogue storage,
+historical versions and backups remain unencrypted by the application.
 
 Coverage reports processed segments/characters, versions, quality, OCR status,
 latest ingestion status, actual calls, and reasoning-response counts.
@@ -1520,6 +1660,7 @@ The CLI reads `logging.json` before initialization. Default output is UTF-8 at
 
 | Field | Default | Meaning |
 | --- | --- | --- |
+| `format` | `json` | JSON Lines; use `text` for traditional headings and indented payloads |
 | `level` | `DEBUG` | Shipped setting; use `INFO` for less detail |
 | `file` | `logs/archive-it.log` | Absolute path or relative to the config file |
 | `max_bytes` | `5242880` | About 5 MiB per file; minimum 1024 |
@@ -1531,6 +1672,9 @@ The CLI reads `logging.json` before initialization. Default output is UTF-8 at
 - Rotation occurs before a record exceeds the limit; one oversized record can
   still exceed it.
 - Settings apply on restart.
+- Configurations without `format` also default to JSON Lines.
+- Switching formats rotates the previous active log before writing new events,
+  preventing mixed-format active files. Existing archives retain their original format.
 - Lower retention does not remove archives from a previous larger setting.
 - Use one process per log file. Rotation is not multi-process safe.
 - Invalid config or file-opening failures stop startup rather than disable logs.
@@ -1547,10 +1691,50 @@ The CLI reads `logging.json` before initialization. Default output is UTF-8 at
 DEBUG also records output lengths, cleaned rewrite lengths, recognized completion
 reasons, and numeric token/duration metadata when supplied by Ollama.
 
-Never recorded:
+#### Per-query prompt capture
 
-- Document contents, source filenames/metadata, or embeddings.
-- Questions, history, prompts, responses, or exception messages.
+The browser UI has an unchecked-by-default **Log model request and response JSON for this query**
+option for ask, summarize, and compare. When selected, the application log
+records the original Ollama HTTP request JSON and assembled response JSON during that query,
+including planning, answer/synthesis batches, and corrective retries. Records use INFO level,
+so they are captured with either supported logging level. Search and index do
+not send model prompts.
+
+Requests and responses can contain the question, selected document filenames, and excerpts from
+private documents. Enable this only when needed; application logs are local but
+not encrypted. Capture is limited to the opted-in query. Without the option,
+requests and responses are not recorded.
+
+With `format=json`, each line is a complete event object with `timestamp`,
+`level`, `logger`, `pid`, `thread`, and `message`. Captured model events also
+have `operation`, `event`, `request_id`, and a nested `payload` object;
+response events include `capture_format=assembled`, `chunks` (the number of
+received JSON chunks), and `stream_complete`. The `payload` is not an escaped JSON string.
+Use a JSON viewer to format individual events for display.
+
+The `model_request` event contains the actual request body, including `model`,
+`messages` (Ollama roles such as `system` and `user`), `format` (the required
+output JSON schema), `options`, `think`, and `stream` when sent by the SDK.
+One `model_response` event is recorded per model call, not per token. Its
+payload is reconstructed from the stream: `message.content` and
+`message.thinking` contain concatenated deltas, tool-call lists are appended,
+and other fields retain their latest values, including final completion/token
+metadata. `capture_format=assembled` distinguishes this reconstructed object
+from original wire JSON. Requests remain exact HTTP payloads. Model streaming
+is unchanged. The `request_id` connects the request and assembled response.
+Neither event is the application's rendered answer.
+With `format=text`, JSON objects are displayed below `json=` with two-space indentation.
+JSON strings retain their escaping; copy the complete object below `json=` into
+a JSON viewer to inspect it. Interrupted streams emit one partial assembled
+response on close with `stream_complete=false`; incomplete JSON fragments are
+not included, and completion metadata is not invented. A completed stream has
+`stream_complete=true` only when Ollama sends `done=true`. Injected non-Ollama test
+models instead produce explicitly labeled `application_prompt` and
+`application_response` objects; those are not HTTP payloads.
+
+Never recorded, even with prompt capture enabled:
+
+- Embeddings or exception messages.
 - Source lines or local variables from stack traces.
 
 DEBUG stack records include code paths, functions, and line numbers. Third-party

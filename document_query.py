@@ -20,6 +20,7 @@ from ollama import ResponseError
 
 from app_logging import LOGGER, log_activity, log_failure
 from chatbot_tech_doc import OLLAMA_BASE_URL, REQUEST_TIMEOUT_SECONDS, REWRITE_MODEL, logged_runnable
+from medical_model import MEDICAL_NOTICE, is_medical_model, verify_local_dependencies
 from document_library import DocumentQueryError
 from document_search import AnswerResult, DocumentSearch, source_label, validate_question
 from document_fact_query import (
@@ -64,6 +65,8 @@ PLAN_PROMPT = ChatPromptTemplate.from_messages([
      "Questions asking for a value or date are extract_fact; questions asking meaning "
      "or an explanation are explain. For example 'What is the monthly rent?' is "
      "extract_fact, while 'Find rent clauses' is search. "
+     "'Who is liable for damages caused by mold?' asks for a stated responsible party: "
+     "use extract_fact, not a whole-document summary or professional advice. "
      "Comparing selected documents or their terms is compare. Requests for all items "
      "matching a category are enumerate; do not use enumerate for a short sample. "
      "Professional legal/tax judgments are advice. "
@@ -72,6 +75,8 @@ PLAN_PROMPT = ChatPromptTemplate.from_messages([
      "Other calculation requests are aggregate; both only propose fact selections, never calculate. "
      "Use explain for a summary only when the user explicitly limits it to a particular "
      "passage or clause, for example 'Explain this parking clause'. "
+     "Requests about requirements, rules, instructions or liabilities stated in a named section "
+     "must use summarize, not legal advice, so the entire named section is reviewed. "
      "Resolve references only when unambiguous. "
      "Use clarify for ambiguous documents, references, or undefined categories. "
      "document_ids must contain only catalogue IDs; null means retain the supplied scope. "
@@ -118,6 +123,12 @@ def remove_scope_filenames(search_question: str, filenames: list[str]) -> str:
 
 def expand_broad_terms_search(question: str, search_question: str) -> tuple[str, list[str]]:
     if not re.search(r"\b(?:terms|conditions|requirements)\b", question, re.IGNORECASE):
+        return search_question, [search_question]
+    from document_synthesis import named_summary_scope
+    if named_summary_scope(question) is not None:
+        return search_question, [search_question]
+    from document_synthesis import named_summary_scope
+    if named_summary_scope(question) is not None:
         return search_question, [search_question]
     topic = re.sub(
         r"^\s*(?:(?:what|which)\s+(?:are|is)|(?:tell|explain|describe)\s+me|list)\s+",
@@ -217,6 +228,8 @@ def render_answer(result: AnswerResult, presentation: Presentation) -> str:
     if result.coverage.get("operation") == "enumerate":
         return format_rows(result.enumeration_rows(), presentation)
     rows = [("Answer", result.answer)]
+    if result.coverage.get("medical_review"):
+        rows.insert(0, ("Medical review", MEDICAL_NOTICE))
     rows.extend(("Source", source_label(record)) for record in result.evidence)
     rows.append(("Coverage", json.dumps(result.coverage)))
     return format_rows(rows, presentation)
@@ -234,7 +247,10 @@ class QuerySession:
         self.search = search
         self.planner = planner
         self.model = model
-        self.enumeration_model = enumeration_model if enumeration_model is not None else model
+        self.enumeration_model = (
+            model if is_medical_model(model) else
+            enumeration_model if enumeration_model is not None else model
+        )
         self.limit = limit
         self.document_ids = document_ids
         self.previous_plan: QueryPlan | None = None
@@ -255,7 +271,12 @@ class QuerySession:
         LOGGER.info("Query session scope changed selected_documents=%d", len(self.document_ids or []))
 
     @log_activity("Personal query planning")
-    def plan(self, question: str, presentation: Presentation | None = None) -> QueryPlan:
+    def plan(
+        self, question: str, presentation: Presentation | None = None, *,
+        log_prompts: bool = False,
+    ) -> QueryPlan:
+        if is_medical_model(self.model):
+            verify_local_dependencies(self.model, self.planner, self.search.embedding)
         report_progress(f"planning; active model={model_name(self.planner)}")
         question = validate_question(question, self.limit)
         if presentation is not None and presentation not in FORMATS:
@@ -280,7 +301,9 @@ class QuerySession:
             selection["items"]["enum"] = sorted(allowed)
             selection["minItems"] = 1
             planner = planner.bind(format=schema)
-        response = logged_runnable("Personal query planner request", planner).invoke(prompt)
+        response = logged_runnable(
+            "Personal query planner request", planner, log_prompts=log_prompts,
+        ).invoke(prompt)
         if not isinstance(response, AIMessage) or response.response_metadata.get("done_reason") == "length":
             raise DocumentQueryError("Planner returned invalid or truncated output; no query was executed.")
         plan_text = response.text
@@ -307,6 +330,16 @@ class QuerySession:
             plan.search_question = remove_scope_filenames(plan.search_question, filenames)
         if presentation is not None:
             plan.presentation = presentation
+        if (plan.intent == "summarize" and not plan.clarification
+                and re.match(r"\s*who\b", question, re.IGNORECASE)
+                and re.search(r"\b(?:liable|responsible)\b", question, re.IGNORECASE)
+                and not re.search(
+                    r"\b(?:summari[sz]e|summary|overview|list|enumerate|all|every|each)\b",
+                    question, re.IGNORECASE,
+                )):
+            plan.intent = "extract_fact"
+            plan.search_question = question.strip()
+            LOGGER.info("Focused responsible-party question routed to evidence retrieval")
         # Guard the motivating corpus-wide ranking even if a model calls it an explanation.
         if re.search(r"\b(?:most|fewest|highest|lowest)\s+(?:\w+\s+)?(?:warnings|receipts|expenses|faults)\b",
                      question, re.IGNORECASE):
@@ -329,16 +362,29 @@ class QuerySession:
         return plan
 
     @log_activity("Personal planned query execution")
-    def execute(self, question: str, presentation: Presentation | None = None) -> str:
+    def execute(
+        self, question: str, presentation: Presentation | None = None, *,
+        log_prompts: bool = False,
+    ) -> str:
         if question.startswith("/facts-"):
             return self.fact_command(question)
         self.pending_fact_query = None
-        plan = self.plan(question, presentation)
+        plan = self.plan(question, presentation, log_prompts=log_prompts)
         if plan.clarification:
             return "Clarification needed: " + plan.clarification
         if plan.filters and plan.intent not in ("aggregate", "fact_query"):
             return "Not supported yet: date, tag, party, and historical-version filters. " \
                 "Select documents explicitly with --document or /select; no query was executed."
+        if (plan.intent in {"search", "explain", "extract_fact", "advice"}
+                and re.search(
+                    r"\b(?:requirements?|instructions?|rules|conditions?|liabilit(?:y|ies)|"
+                    r"liable|responsibilit(?:y|ies)|responsible|obligations?)\b",
+                    question, re.IGNORECASE,
+                )):
+            from document_synthesis import named_summary_scope
+            if named_summary_scope(question) is not None:
+                plan.intent = "summarize"
+                plan.search_question = question.strip()
         if plan.intent in ("aggregate", "fact_query"):
             self.previous_plan = None
             self.previous_result = None
@@ -357,7 +403,9 @@ class QuerySession:
                     for record in catalogue
                 ], indent=2)
             report_progress(f"proposing reviewed-fact selection; active model={model_name(self.planner)}")
-            proposal = propose_fact_query(question, catalogue, self.planner)
+            proposal = propose_fact_query(
+                question, catalogue, self.planner, log_prompts=log_prompts,
+            )
             if proposal.clarification is not None:
                 return "Clarification needed: " + proposal.clarification
             if proposal.operation is None:
@@ -401,11 +449,21 @@ class QuerySession:
             if plan.intent in {"search", "explain", "extract_fact"}
             else (plan.search_question, [plan.search_question])
         )
+        if (plan.intent in {"search", "explain", "extract_fact"}
+                and len(search_questions) == 1
+                and question.strip() != plan.search_question):
+            from document_search import field_terms
+            original_terms = field_terms(question)
+            if original_terms and original_terms <= field_terms(plan.search_question):
+                search_questions = [question.strip()]
+            else:
+                search_questions = [question.strip(), *search_questions]
         if plan.intent in ("summarize", "compare", "enumerate"):
             from document_synthesis import synthesize
             operation_model = self.enumeration_model if plan.intent == "enumerate" else self.model
             result = synthesize(self.search.library, operation_model, plan.intent,
-                                plan.search_question, plan.document_ids)
+                                plan.search_question, plan.document_ids,
+                                log_prompts=log_prompts)
         elif plan.intent == "search":
             found = self.search.search_many(search_questions, plan.document_ids, limit=self.limit)
             evidence = [dict(record, label=index)
@@ -419,11 +477,13 @@ class QuerySession:
                 result = self.search.answer(
                     answer_question, self.model, plan.document_ids,
                     limit=self.limit, search_questions=search_questions,
+                    log_prompts=log_prompts,
                 )
             except DocumentQueryError as error:
                 fallback_model = self.enumeration_model
                 if not (
-                    re.search(r"\b(?:terms|conditions|requirements)\b", question, re.IGNORECASE)
+                    not is_medical_model(self.model)
+                    and re.search(r"\b(?:terms|conditions|requirements)\b", question, re.IGNORECASE)
                     and "validation failed stage=answer batch=1" in str(error)
                     and model_name(fallback_model) != model_name(self.model)
                 ):
@@ -435,6 +495,7 @@ class QuerySession:
                 result = self.search.answer(
                     answer_question, fallback_model, plan.document_ids,
                     limit=self.limit, search_questions=search_questions,
+                    log_prompts=log_prompts,
                 )
                 result.coverage["model_requests"] = result.coverage.get("model_requests", 0) + 2
                 result.coverage["answer_model_fallback"] = model_name(fallback_model)

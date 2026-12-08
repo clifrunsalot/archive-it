@@ -36,11 +36,16 @@ SUMMARY_CASE = Case(
         ("1200", "USD 1200"), ("50", "USD 50"), ("500", "USD 500"),
         ("electricity", "electricity"), ("internet", "internet"), ("water", "water"),
         ("2027-01-01", "2027-01-01"), ("2027-12-31", "2027-12-31"),
-        ("40", "USD 40"), ("65", "USD 65"), ("conflict", "conflict"),
-        ("unclear", "unclear"),
+        ("40", "USD 40"), ("65", "USD 65"),
+        (r"conflict|differ|discrepan|\bwhile\b|\bbut\b", "conflict"),
+        (r"unclear|unknown|unspecified|not (?:stated|specified)", "unclear"),
     )),
     ("addendum controls", "supersedes"),
-    qualifiers=((r"deposit", r"refundable"), (r"deposit", r"\bonce\b|\bone[- ]time\b")),
+    qualifiers=(
+        (r"deposit", r"refundable"), (r"deposit", r"\bonce\b|\bone[- ]time\b"),
+        (r"storage", r"which (?:document |fee |one )?controls|controlling document|"
+         r"(?:document|fee|precedence).{0,40}(?:unclear|unknown|unspecified)"),
+    ),
 )
 
 
@@ -92,6 +97,23 @@ def test_summary_oracle_rejects_incomplete_or_unsupported_output(defect):
     ], {})
     with pytest.raises(AssertionError):
         check_claims(SUMMARY_CASE, result)
+
+
+def test_summary_oracle_accepts_explicit_contrast_and_controlling_document_uncertainty():
+        rows = [f"{paragraph} [{index}]" for index, paragraph in enumerate(PARAGRAPHS, 1)]
+        rows[3] = (
+            "The lease states a USD 40 monthly storage fee, while the addendum states USD 65. "
+            "The controlling document for the storage fee is unclear. [4]"
+        )
+        evidence = [{"label": index, "text": paragraph}
+                    for index, paragraph in enumerate(PARAGRAPHS, 1)]
+        check_claims(SUMMARY_CASE, AnswerResult("\n".join(rows), evidence, {}))
+        rows[3] = (
+            "The lease states a USD 40 monthly storage fee, while the addendum states USD 65. "
+            "It is unknown which party controls the payment. [4]"
+        )
+        with pytest.raises(AssertionError, match="conditional claim lost"):
+            check_claims(SUMMARY_CASE, AnswerResult("\n".join(rows), evidence, {}))
 
 
 @pytest.mark.parametrize("frequency", ["payable once", "a one-time payment", "a one time payment"])
@@ -229,6 +251,10 @@ def test_workspace_rejects_planner_scope_expansion_before_generation(
 def test_workspace_cancel_and_resume_reuses_only_validated_checkpoints(
     workspace_corpus, monkeypatch, capsys,
 ):
+    monkeypatch.setattr(
+        "document_answers.invoke_with_deadline",
+        lambda model, prompt, seconds: model.invoke(prompt),
+    )
     library, identifier, path = workspace_corpus
     write_document(path, tuple(f"Section {number}: " + "Rent conditions apply. " * 45
                                for number in range(8)))

@@ -423,7 +423,7 @@ def test_ollama_fact_schema_and_output_budget_preserve_planner_configuration(con
     assert isinstance(planner, ChatOllama)
     captured = []
 
-    def transport(name, model):
+    def transport(name, model, *, log_prompts=False):
         assert name == "Typed fact query planner"
         captured.append(model)
         return RunnableLambda(lambda _: message(fact_ids=[facts[0]["fact_id"]]))

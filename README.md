@@ -69,17 +69,64 @@ on Apple Silicon for GPU acceleration; a
 Model downloads require network access, but document queries use the local
 service. The application does not download models automatically.
 
+#### Optional medical document model
+
+MedGemma 1.5 4B Q4 is available for **experimental lab-report extraction and
+source-grounded explanation**, not diagnosis or treatment. Review the
+[HAI-DEF terms](https://developers.google.com/health-ai-developer-foundations/terms)
+before installing:
+
+```bash
+.venv/bin/python document_library.py install-medical-model --accept-terms
+```
+
+This downloads approximately 3.3 GB from the community Ollama package
+`dcarrascosa/medgemma-1.5-4b-it:Q4_K_M`, not a Google-published Ollama build.
+The tool checks a pinned artifact digest before using it. Installation is
+explicit; selecting a missing model produces installation instructions rather
+than silently downloading or using another model.
+
+Select that model in the browser's **Answer model** dropdown for lab reports,
+or pass it explicitly:
+
+```bash
+.venv/bin/python document_library.py summarize 'Describe the reported lab results, preserving values, units, ranges and flags' \
+  --document DOCUMENT_ID --model dcarrascosa/medgemma-1.5-4b-it:Q4_K_M
+```
+
+Model selection is manual; the tool does not infer a medical document from its
+filename. Medical prompts preserve reported values, units, ranges, flags and
+dates, keep existing citation validation, and display a clinician-review notice.
+These instructions are not clinical validation. This integration uses extracted
+text/OCR, **not MedGemma's image input**; verify PDF table alignment and extraction
+against the original. It does not replace the planner or embedding model with
+MedGemma, but medical ask/chat requests reject non-loopback and cloud-backed
+Ollama clients and do not silently fall back to another answer model.
+
+For stronger isolation, disable Ollama's cloud features with `OLLAMA_NO_CLOUD=1`
+in the **Ollama server's environment**, then restart Ollama, or use its documented
+`disable_ollama_cloud` server setting. Setting this only for the Python client
+does not reconfigure an already-running server. After downloading, enforce
+outbound-network restrictions and test offline if zero-egress assurance is
+required. The installer does not change global Ollama settings or firewall rules.
+See [Ollama's FAQ](https://docs.ollama.com/faq).
+
 ### 3. Import and explore a document
 
 ```bash
 .venv/bin/python document_library.py ingest /path/to/document.pdf
 .venv/bin/python document_library.py list
 .venv/bin/python document_library.py workspace
+.venv/bin/python document_library.py web
 ```
 
 In the workspace, select a document and choose **index** before using **search**
 or focused **ask** questions. Importing and extracting documents does not require
 Ollama; indexing and model-assisted queries do.
+
+For a browser interface, `web` prints a local URL. Open it to select documents,
+index them, and ask successive questions or choose search, summarize, and compare.
+The server listens only on `127.0.0.1`; stop it with Ctrl+C.
 
 For direct commands, replace `DOCUMENT_ID` with an ID returned by `ingest` or
 `list`:

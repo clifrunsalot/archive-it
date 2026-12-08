@@ -63,6 +63,31 @@ def test_factual_plan_uses_original_question_if_model_omits_search_intent(sessio
     assert result.search_question == "What is the monthly rent?"
 
 
+def test_focused_liability_question_does_not_scan_whole_document(session, monkeypatch):
+    service, planner, _, _ = session
+    question = "Who is liable for damages caused by mold?"
+    planner.return_value = plan_message(intent="summarize", search_question=question)
+    service.search.answer = Mock(return_value=AnswerResult("Tenant liability [1]", [], {}))
+    synthesis = Mock(side_effect=AssertionError("Focused question must not scan the whole lease"))
+    monkeypatch.setattr("document_synthesis.synthesize", synthesis)
+
+    assert service.execute(question).startswith("Tenant liability")
+    assert service.previous_plan.intent == "extract_fact"
+    assert service.search.answer.call_args.args[0] == question
+    synthesis.assert_not_called()
+
+
+@pytest.mark.parametrize("question", [
+    "Summarize who is liable for damages caused by mold.",
+    "Who is liable for damages caused by mold? Summarize all lease obligations.",
+    "List all liabilities and responsibilities under the lease.",
+])
+def test_liability_routing_preserves_explicit_whole_document_requests(session, question):
+    service, planner, _, _ = session
+    planner.return_value = plan_message(intent="summarize", search_question=question)
+    assert service.plan(question).intent == "summarize"
+
+
 @pytest.mark.parametrize(
     ("question", "search_question", "expanded"),
     [
@@ -87,7 +112,89 @@ def test_broad_terms_question_expands_retrieval_facets(session, question, search
             search_question,
         ]
     else:
-        assert search_questions == [search_question]
+        assert search_questions == [question]
+
+
+def test_named_section_requirements_review_the_entire_section(session):
+    service, planner, _, identifier = session
+    source_path = Path(service.search.library.snapshots([identifier])[0].source_path)
+    source_text = """# FREEZING WEATHER INSTRUCTIONS
+1. Keep the heat on at least 55 degrees and all windows closed.
+2. Leave the cabinet doors under sinks open.
+3. Drip all faucets; use a steady stream in severe subfreezing weather.
+4. Keep drains open and clear of obstacles.
+5. Bring potted or hanging plants inside and protect the floors.
+6. Contact management before being away more than 24 hours in freezing weather.
+7. Notify management immediately about leaks, ice or other hazards.
+8. Use extra caution walking and driving in freezing rain or snow; hold stair rails.
+9. Unless required by law, management has no duty to remove common-area ice or snow.
+# NEXT SECTION
+Unrelated content.
+"""
+    source_path.write_text(source_text)
+    service.search.library.ingest(source_path)
+    planner.return_value = plan_message(
+        intent="explain",
+        search_question="What are the requirements in the named section?",
+    )
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        records = json.loads(prompt.to_messages()[-1].text.split("(JSON):\n", 1)[1])
+        labels = [record["label"] for record in records]
+        text = "\n".join(record["text"] for record in records)
+        return AIMessage(content=json.dumps({
+            "status": "findings",
+            "findings": [{"text": text, "citations": labels}],
+        }))
+
+    service.model = RunnableLambda(answer)
+    question = 'What are the requirements under the section "FREEZING WEATHER INSTRUCTIONS"?'
+    assert query.expand_broad_terms_search(
+        question, "freezing weather instructions",
+    ) == ("freezing weather instructions", ["freezing weather instructions"])
+
+    service.execute(question)
+
+    assert service.previous_plan.intent == "summarize"
+    assert service.previous_plan.search_question == question
+    assert service.previous_result.coverage["summary_scope"] == "named_section"
+    assert service.previous_result.coverage["synthesis_strategy"] == "source_excerpt"
+    assert service.previous_result.coverage["model_requests"] == 0
+    for requirement in range(1, 10):
+        assert f"{requirement}." in service.previous_result.answer
+    assert "NEXT SECTION" not in service.previous_result.answer
+    assert "Fee/amount" not in service.previous_result.answer
+    assert prompts == []
+
+
+@pytest.mark.parametrize("intent", ["explain", "advice"])
+def test_named_section_liability_bypasses_model_summary(session, intent):
+    service, planner, answer, identifier = session
+    source_path = Path(service.search.library.snapshots([identifier])[0].source_path)
+    source_path.write_text(
+        "# MOLD ADDENDUM\n"
+        "Tenant is liable for damage caused by the tenant's failure to report visible mold.\n"
+        "Tenant must promptly notify management of suspected mold.\n"
+        "# NEXT SECTION\nUnrelated content.\n"
+    )
+    service.search.library.ingest(source_path)
+    planner.return_value = plan_message(
+        intent=intent,
+        search_question="What would a tenant be liable for?",
+    )
+
+    result = service.execute(
+        'What would a tenant be liable for under the section "MOLD ADDENDUM"?',
+    )
+
+    assert service.previous_plan.intent == "summarize"
+    assert service.previous_result.coverage["synthesis_strategy"] == "source_excerpt"
+    assert "Tenant is liable for damage caused by the tenant's failure to report visible mold." in result
+    assert "Tenant must promptly notify management of suspected mold." in result
+    assert "NEXT SECTION" not in result
+    answer.assert_not_called()
 
 
 def test_broad_terms_answer_uses_configured_alternate_model_after_validation_failure(session):
@@ -163,7 +270,9 @@ def test_format_is_separate_from_retrieval_and_ascii_is_deterministic(session):
     assert "$1200 [1]" in result
     assert "Coverage" in result
     assert identifier in result.replace("\n", "").replace("|", "").replace(" ", "")
-    service.search.embedding.embed_query.assert_called_once_with("What is the monthly rent?")
+    assert [call.args[0] for call in service.search.embedding.embed_query.call_args_list] == [
+        "Show monthly rent as an ASCII table.", "What is the monthly rent?",
+    ]
     messages = answer.call_args.args[0].to_messages()
     assert "ASCII table" not in messages[-1].content
 
@@ -199,6 +308,7 @@ def test_enumeration_routes_to_all_passage_synthesis_without_search(session, mon
     assert "Fitness room [1]" in result
     synthesize.assert_called_once_with(
         service.search.library, service.model, "enumerate", "List all amenities", [identifier],
+        log_prompts=False,
     )
     service.search.embedding.embed_query.assert_not_called()
     answer.assert_not_called()
@@ -351,15 +461,26 @@ def test_ambiguous_reference_requests_clarification(session):
     answer.assert_not_called()
 
 
+def test_original_question_survives_planner_padding(session):
+    service, planner, _, _ = session
+    original = "Where can satellite dishes be installed?"
+    rewritten = "Where can satellite dishes be installed according to the signed lease document?"
+    planner.return_value = plan_message(search_question=rewritten)
+    service.search.answer = Mock(return_value=AnswerResult("Answer [1]", [], {}))
+    service.execute(original)
+    assert service.search.answer.call_args.kwargs["search_questions"] == [original]
+
+
 def test_format_follow_up_reuses_evidence_without_retrieval_or_generation(session):
     service, planner, answer, identifier = session
     service.execute("What is the rent?")
+    retrieval_calls = service.search.embedding.embed_query.call_count
     planner.return_value = plan_message(intent="reformat", search_question="", presentation="csv")
     result = service.execute("Put that in CSV")
     assert result.startswith("Type,Content")
     assert "Source," in result
     assert answer.call_count == 1
-    assert service.search.embedding.embed_query.call_count == 1
+    assert service.search.embedding.embed_query.call_count == retrieval_calls
     prompt = planner.call_args.args[0].to_messages()[-1].content
     assert '"previous_plan"' in prompt
     assert "Monthly rent is $1200" not in prompt
@@ -524,7 +645,7 @@ def test_chat_interruptions_are_clean(session, monkeypatch, capsys, ending):
     assert capsys.readouterr().out.endswith("Goodbye.\n")
 
 
-def test_logs_do_not_record_plan_question_or_output(session, tmp_path):
+def test_query_prompt_capture_is_opt_in(session, tmp_path):
     service, planner, answer, identifier = session
     config = tmp_path / "logging.json"
     config.write_text(json.dumps({
@@ -540,11 +661,19 @@ def test_logs_do_not_record_plan_question_or_output(session, tmp_path):
                           "text": "SECRET-ANSWER"}],
         }))
         service.execute("SECRET-QUESTION")
+        default_text = (tmp_path / "test.log").read_text()
+        assert "SECRET-" not in default_text
+        assert identifier not in default_text
+        assert "lease.txt" not in default_text
+        service.execute("OPT-IN-QUESTION", log_prompts=True)
         text = (tmp_path / "test.log").read_text()
         assert "Query planned intent=extract_fact" in text
-        assert "SECRET-" not in text
-        assert identifier not in text
-        assert "lease.txt" not in text
+        assert "OPT-IN-QUESTION" in text
+        assert "Rent is $1200 per month" in text
+        assert "SECRET-QUESTION" not in text
+        assert "SECRET-ANSWER" in text
+        assert identifier in text
+        assert "lease.txt" in text
     finally:
         for handler in LOGGER.handlers:
             handler.close()

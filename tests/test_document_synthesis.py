@@ -1,6 +1,8 @@
+import io
 import json
 import logging
 import os
+import re
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,8 +13,18 @@ from langchain_core.runnables import RunnableLambda
 from langchain_ollama import ChatOllama
 
 import document_synthesis as synthesis
+from app_logging import LOGGER
 from document_answers import SynthesisValidationError, parse_findings
 from document_library import DocumentLibrary, DocumentQueryError
+
+
+@pytest.fixture
+def sync_ollama_transport(monkeypatch):
+    # These tests inspect the synchronous SDK payload; deadline cancellation has separate tests.
+    monkeypatch.setattr(
+        "document_answers.invoke_with_deadline",
+        lambda model, prompt, seconds: model.invoke(prompt),
+    )
 
 
 @pytest.fixture
@@ -69,6 +81,32 @@ def test_comparison_reads_selected_extractions_without_index(documents):
                for call in model.call_args_list)
 
 
+def test_synthesis_prompt_capture_is_opt_in(documents):
+    library, ids = documents
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    previous_handlers, previous_level = LOGGER.handlers[:], LOGGER.level
+    LOGGER.handlers = [handler]
+    LOGGER.setLevel(logging.INFO)
+    try:
+        synthesis.synthesize(
+            library, RunnableLambda(responding), "summarize", "Private question", ids[:1],
+            resume=False,
+        )
+        assert "Private question" not in stream.getvalue()
+        assert "Monthly rent $1200" not in stream.getvalue()
+
+        synthesis.synthesize(
+            library, RunnableLambda(responding), "summarize", "Private question", ids[:1],
+            resume=False, log_prompts=True,
+        )
+        assert "Private question" in stream.getvalue()
+        assert "Monthly rent $1200" in stream.getvalue()
+    finally:
+        LOGGER.handlers = previous_handlers
+        LOGGER.setLevel(previous_level)
+
+
 def test_final_synthesis_accepts_eight_findings_but_input_notes_remain_bounded(documents):
     library, ids = documents
     calls = []
@@ -115,6 +153,29 @@ def test_synthesis_instructions_require_all_supporting_sources_and_separate_cond
     instructions = prompt.to_messages()[0].text
     assert "Separate topics; cite ALL sources for every claim" in instructions
     assert "Keep conditions/frequencies with their original obligations" in instructions
+    assert "Copy dates verbatim" in instructions
+    assert "never spell out numeric dates or add omitted years" in instructions
+    assert "Select support before text" in instructions
+    assert "which document controls" in instructions
+    assert '"citations":[1]' not in instructions
+
+
+def test_synthesis_prompt_omits_location_counters_without_mutating_original_evidence():
+    records = [
+        {"label": 2, "location": {"line_start": 3, "char_start": 0},
+         "text": "Tenant pays electricity."},
+    ]
+    prompt = synthesis.prompt_for("summarize", "Summarize", "final", records)
+    supplied = json.loads(prompt.to_messages()[-1].text.split("(JSON):\n", 1)[1])
+    assert supplied == [{"label": 2, "text": "Tenant pays electricity."}]
+    assert records[0]["location"] == {"line_start": 3, "char_start": 0}
+
+
+def test_summary_schema_prevents_inline_citations_in_finding_text():
+    pattern = synthesis.FINAL_SCHEMA["properties"]["findings"]["items"]["properties"]["text"]["pattern"]
+    assert re.fullmatch(pattern, "Supported fact with a date 06/01/2026.")
+    assert re.fullmatch(pattern, "Supported fact [1].") is None
+    assert re.fullmatch(pattern, "[1] Supported fact.") is None
 
 
 def test_comparison_can_reuse_note_text_without_copying_inline_citations(documents):
@@ -340,7 +401,9 @@ def test_enumeration_single_passage_truncation_fails_once(documents):
     assert model.call_count == 1
 
 
-def test_enumeration_rejects_hidden_reasoning_without_retry_or_checkpoint(documents, monkeypatch):
+def test_enumeration_rejects_hidden_reasoning_without_retry_or_checkpoint(
+    documents, monkeypatch, sync_ollama_transport,
+):
     from chatbot_tech_doc import get_llm
 
     library, ids = documents
@@ -367,7 +430,7 @@ def test_enumeration_rejects_hidden_reasoning_without_retry_or_checkpoint(docume
     ("qwen3.5:4b", [2048, 2048]),
 ])
 def test_synthesis_truncation_retry_preserves_schema_and_uses_effective_budget(
-    documents, monkeypatch, stage, name, budgets, caplog,
+    documents, monkeypatch, stage, name, budgets, caplog, sync_ollama_transport,
 ):
     from chatbot_tech_doc import get_llm
 
@@ -443,6 +506,126 @@ def test_live_deepseek_manual_lease_summary(tmp_path):
     assert synthesis.cited_labels(result.answer)
 
 
+@pytest.mark.parametrize("question", [
+    "What are the main points in the addendum 'Electric Vehicle Charging Stations'?",
+    'Summarize the "Electric Vehicle Charging Stations" addendum.',
+])
+def test_named_addendum_summary_excludes_other_sections(documents, monkeypatch, question):
+    library, ids = documents
+    snapshot = library.snapshots(ids[:1])[0]
+    pages = [
+        "CONTENTS\nELECTRIC VEHICLE CHARGING STATIONS ADDENDUM\nOTHER ADDENDUM",
+        "Property\nELECTRIC VEHICLE (“EV”) CHARGING STATIONS\nADDENDUM\n"
+        "Charging costs $10.\nAVAILABILITY AND ACCESS\nResidents can enroll.",
+        "Electric Vehicle Charging Stations Addendum\nSignature Details\nSigned.",
+        "Property\nFREEZING WEATHER INSTRUCTIONS\nKeep heat on.",
+    ]
+    snapshot.extraction["segments"] = [
+        {"text": text, "location": {"page": number}}
+        for number, text in enumerate(pages, 1)
+    ]
+    monkeypatch.setattr(library, "snapshots", lambda _: [snapshot])
+    model = Mock(side_effect=responding)
+    result = synthesis.synthesize(library, RunnableLambda(model), "summarize", question, ids[:1])
+    assert model.call_count == 1
+    prompt = model.call_args.args[0].to_string()
+    assert "Charging costs $10." in prompt and "Signature Details" in prompt
+    assert "Keep heat on" not in prompt and "CONTENTS" not in prompt
+    assert {r["location"]["page"] for r in result.evidence} == {2, 3}
+    assert result.coverage["summary_scope"] == "named_section"
+    assert not result.coverage["all_extracted_text_processed"]
+    assert result.coverage["all_scoped_text_processed"]
+    assert result.coverage["documents"][0]["characters_processed"] < sum(map(len, pages))
+
+
+def test_named_section_requirements_return_verbatim_text_without_model_calls(documents):
+    library, ids = documents
+    source = Path(library.snapshots(ids[:1])[0].source_path)
+    source.write_text(
+        "# FREEZING WEATHER INSTRUCTIONS\n"
+        "1. Keep the heat on at least 55 degrees.\n"
+        "2. Leave the cabinet doors under sinks open.\n"
+        "3. Drip all faucets during subfreezing weather.\n"
+        "____________________ (Tenant) Date\n"
+        "FREEZING WEATHER INSTRUCTIONS\nSignature Details\nSigner IP Address 192.0.2.1\n"
+        "# NEXT SECTION\nUnrelated text.\n"
+    )
+    library.ingest(source)
+    model = Mock()
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(model), "summarize",
+        'What are the requirements under the section "FREEZING WEATHER INSTRUCTIONS"?',
+        ids[:1],
+    )
+
+    model.assert_not_called()
+    assert result.coverage["synthesis_strategy"] == "source_excerpt"
+    assert result.coverage["model_requests"] == 0
+    assert result.coverage["summary_scope"] == "named_section"
+    assert result.coverage["all_scoped_text_processed"]
+    assert all(f"{number}." in result.answer for number in range(1, 4))
+    assert "Signer IP Address" not in result.answer
+    assert "NEXT SECTION" not in result.answer
+
+
+def test_named_section_liability_returns_verbatim_text_without_model_calls(documents):
+    library, ids = documents
+    source = Path(library.snapshots(ids[:1])[0].source_path)
+    source.write_text(
+        "# MOLD ADDENDUM\n"
+        "Tenant is liable for damage caused by the tenant's failure to report visible mold.\n"
+        "Tenant must promptly notify management of suspected mold.\n"
+        "____________________ (Tenant) Date\n"
+        "# NEXT SECTION\nUnrelated text.\n"
+    )
+    library.ingest(source)
+    model = Mock()
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(model), "summarize",
+        'What would a tenant be liable for under the section "MOLD ADDENDUM"?',
+        ids[:1],
+    )
+
+    model.assert_not_called()
+    assert result.coverage["synthesis_strategy"] == "source_excerpt"
+    assert "Tenant is liable for damage caused by the tenant's failure to report visible mold." in result.answer
+    assert "Tenant must promptly notify management of suspected mold." in result.answer
+    assert "NEXT SECTION" not in result.answer
+    assert "(Tenant) Date" not in result.answer
+
+
+@pytest.mark.parametrize("body", [
+    "RENT ADDENDUM\nRent monthly.",
+    "EV ADDENDUM\nCharging terms.\nOTHER ADDENDUM\nRules.\nEV ADDENDUM\nMore terms.",
+])
+def test_named_scope_missing_or_ambiguous_never_runs_model(documents, monkeypatch, body):
+    library, ids = documents
+    snapshot = library.snapshots(ids[:1])[0]
+    snapshot.extraction["segments"] = [{"text": body, "location": {"page": 1}}]
+    monkeypatch.setattr(library, "snapshots", lambda _: [snapshot])
+    model = Mock()
+    with pytest.raises(DocumentQueryError, match="Named section is"):
+        synthesis.synthesize(library, RunnableLambda(model), "summarize",
+                             "Summarize the addendum 'EV'", ids[:1])
+    model.assert_not_called()
+
+
+def test_named_markdown_scope_preserves_nested_headings_and_offsets(documents, monkeypatch):
+    library, ids = documents
+    snapshot = library.snapshots(ids[:1])[0]
+    text = "# Other\nUnrelated.\n# Charging\nTerms.\n## Fees\nPay $10.\n# Pets\nNo pets."
+    snapshot.extraction["segments"] = [{"text": text, "location": {"line_start": 1}}]
+    records = synthesis.records_for([snapshot])
+    scoped = synthesis.section_records(records, [snapshot], "Charging")
+    assert "".join(r["text"] for r in scoped) == "# Charging\nTerms.\n## Fees\nPay $10.\n"
+    for record in scoped:
+        location = record["location"]
+        assert text[location["char_start"]:location["char_end"]] == record["text"]
+    assert scoped[0]["location"]["line_start"] == 3
+
+
 def test_short_summary_uses_original_sources_in_one_call(documents, tmp_path):
     library, ids = documents
     source = tmp_path / "lease-0.txt"
@@ -483,9 +666,49 @@ def test_summary_date_requires_the_cited_passage_not_just_any_supplied_source(cl
     validate_cited_dates(claim + " [1] [3]", sources)
 
 
+@pytest.mark.parametrize("source,claim", [
+    ("Jul 1, 2026", "July 1, 2026"),
+    ("Jul. 1 2026", "2026-07-01"),
+    ("07/31/2026", "July 31, 2026"),
+    ("31/07/2026", "2026-07-31"),
+    ("07/01/2026", "7/1/2026"),
+    ("31/07/26", "31/7/26"),
+])
+def test_date_notation_supported_only_by_cited_passage(source, claim):
+    from document_answers import validate_cited_dates
+
+    sources = {1: {"text": source}, 2: {"text": "No dates here."}}
+    validate_cited_dates(claim + " [1]", sources)
+    with pytest.raises(SynthesisValidationError, match="date_not_in_cited_sources"):
+        validate_cited_dates(claim + " [2]", sources)
+
+
+@pytest.mark.parametrize("source,claim", [
+    ("07/01/2026", "July 1, 2026"),
+    ("07/01/2026", "January 7, 2026"),
+    ("07/01/26", "07/01/2026"),
+    ("07/01/2026", "07/02/2026"),
+    ("No dates here.", "07/01/2026"),
+    ("Jul 1, 2026", "Jul 2, 2026"),
+])
+def test_date_validation_does_not_guess_or_accept_unsupported_dates(source, claim):
+    from document_answers import validate_cited_dates
+
+    with pytest.raises(SynthesisValidationError, match="date_not_in_cited_sources"):
+        validate_cited_dates(claim + " [1]", {1: {"text": source}})
+
+
+@pytest.mark.parametrize("text", ["2026-02-30", "02/30/2026", "Feb. 30, 2026"])
+def test_invalid_calendar_dates_are_rejected(text):
+    from document_answers import calendar_dates
+
+    with pytest.raises(SynthesisValidationError, match="invalid_calendar_date"):
+        calendar_dates(text)
+
+
 @pytest.mark.parametrize("repair", [True, False])
 def test_direct_summary_corrects_misplaced_date_citation_or_publishes_nothing(
-    documents, tmp_path, monkeypatch, repair, caplog,
+    documents, tmp_path, monkeypatch, repair, caplog, sync_ollama_transport,
 ):
     from chatbot_tech_doc import get_llm
 
@@ -583,7 +806,9 @@ def test_direct_summary_must_cite_each_selected_document(documents):
     assert model.call_count == 1
 
 
-def test_direct_summary_cancellation_persists_no_partial_checkpoint(documents, monkeypatch):
+def test_direct_summary_cancellation_persists_no_partial_checkpoint(
+    documents, monkeypatch, sync_ollama_transport,
+):
     from chatbot_tech_doc import get_llm
 
     library, ids = documents
@@ -606,10 +831,10 @@ def test_direct_summary_retry_obeys_invocation_budget(documents):
     assert model.call_count == 1
 
 
-@pytest.mark.parametrize("configured_budget", [2048, 8192])
+@pytest.mark.parametrize("configured_budget", [2048, 8192, 16384])
 @pytest.mark.parametrize("reason", ["length", "stop"])
-def test_deepseek_summary_final_retry_keeps_larger_budget_and_only_expands_on_truncation(
-    documents, monkeypatch, configured_budget, reason, caplog,
+def test_deepseek_summary_final_retry_keeps_larger_budget_for_all_validation_failures(
+    documents, monkeypatch, configured_budget, reason, caplog, sync_ollama_transport,
 ):
     from chatbot_tech_doc import get_llm
 
@@ -628,7 +853,7 @@ def test_deepseek_summary_final_retry_keeps_larger_budget_and_only_expands_on_tr
     ])
     monkeypatch.setattr(client._client, "chat", chat)
     result = synthesis.synthesize(library, client, "summarize", "Rent?", ids[:1])
-    expected_retry = max(configured_budget, 4096) if reason == "length" else configured_budget
+    expected_retry = max(configured_budget, 4096)
     assert [call.kwargs["options"]["num_predict"] for call in chat.call_args_list] == [
         configured_budget, expected_retry,
     ]
@@ -638,7 +863,9 @@ def test_deepseek_summary_final_retry_keeps_larger_budget_and_only_expands_on_tr
     assert client.num_predict == configured_budget
 
 
-def test_deepseek_repeated_direct_truncation_persists_no_checkpoint(documents, monkeypatch):
+def test_deepseek_repeated_direct_truncation_persists_no_checkpoint(
+    documents, monkeypatch, sync_ollama_transport,
+):
     from chatbot_tech_doc import get_llm
 
     library, ids = documents
@@ -972,7 +1199,9 @@ def test_invalid_checkpoint_is_explicit(documents):
                      stage="input", batch=1, stats={"requests": 0})
 
 
-def test_real_client_direct_resume_and_version_change(documents, tmp_path, monkeypatch):
+def test_real_client_direct_resume_and_version_change(
+    documents, tmp_path, monkeypatch, sync_ollama_transport,
+):
     from chatbot_tech_doc import get_llm
     from langchain_ollama import ChatOllama
     library, ids = documents
@@ -1045,7 +1274,7 @@ def test_no_findings_document_preserved_without_reducing_its_notices(documents):
     assert "not proof of absence" in result.answer
 
 
-def test_no_resume_bypasses_persistent_checkpoints(documents, monkeypatch):
+def test_no_resume_bypasses_persistent_checkpoints(documents, monkeypatch, sync_ollama_transport):
     from chatbot_tech_doc import get_llm
     from langchain_ollama import ChatOllama
     library, ids = documents
@@ -1105,6 +1334,172 @@ def test_retry_exhaustion_does_not_weaken_validation(documents, caplog):
             synthesis.synthesize(library, RunnableLambda(model), "summarize", "Summarize", ids[:1])
     assert model.call_count == 2
     assert "stage=final batch=1 attempt=2 reason=citations_outside_batch" in caplog.text
+
+
+def test_schema_retry_reports_count_and_null_citations(documents):
+    library, _ = documents
+    prompts = []
+
+    def respond(prompt):
+        prompts.append(prompt.to_string())
+        return AIMessage(content=json.dumps({
+            "status": "findings",
+            "findings": [{"text": "SECRET", "citations": None} for _ in range(4)],
+        }))
+
+    with pytest.raises(DocumentQueryError, match="after one corrective retry"):
+        synthesis.SynthesisRun(library, None, 600, 80).generate(
+            RunnableLambda(respond),
+            synthesis.prompt_for("summarize", "Terms", "input", [
+                {"label": 1, "text": "Rent payable monthly."},
+            ]),
+            {1}, 1800, stage="input", batch=1, stats={"requests": 0},
+        )
+    assert len(prompts) == 2
+    assert "Returned 4 findings; maximum 3." in prompts[1]
+    assert "4 findings lack nonempty citation arrays" in prompts[1]
+    assert "never invent citations" in prompts[1]
+    assert "SECRET" not in prompts[1]
+
+
+@pytest.mark.parametrize("single_fails", [False, True])
+@pytest.mark.parametrize("failure", ["missing_citations", "truncated_output"])
+def test_notes_split_after_schema_retry_and_fail_closed(
+    documents, monkeypatch, caplog, single_fails, failure,
+):
+    library, ids = documents
+    original = synthesis.records_for(library.snapshots(ids))
+    records = [
+        {**original[0], "label": label, "text": f"Monthly rent payment number {label}."}
+        for label in range(1, 4)
+    ] + [{**original[1], "label": 4}]
+    monkeypatch.setattr(synthesis, "records_for", lambda _: records)
+    calls = []
+
+    def respond(prompt):
+        supplied = json.loads(prompt.to_messages()[-1].text.split("(JSON):\n", 1)[1])
+        calls.append(supplied)
+        if "label" in supplied[0] and (len(supplied) > 1 or single_fails):
+            if failure == "truncated_output":
+                return AIMessage(content="", response_metadata={"done_reason": "length"})
+            return AIMessage(content=json.dumps({
+                "status": "findings",
+                "findings": [{"text": "Unsupported", "citations": None}],
+            }))
+        return responding(prompt)
+
+    model = RunnableLambda(respond)
+    if single_fails:
+        with pytest.raises(DocumentQueryError, match="after one corrective retry"):
+            synthesis.synthesize(library, model, "compare", "Compare rent", ids)
+        assert len(calls) == (3 if failure == "truncated_output" else 4)
+    else:
+        result = synthesis.synthesize(library, model, "compare", "Compare rent", ids)
+        assert result.coverage["all_extracted_text_processed"]
+        assert result.coverage["model_requests"] == len(calls)
+        assert all(f"[{label}]" in result.answer for label in range(1, 5))
+    assert "batch split after validation failure" in caplog.text
+
+
+@pytest.mark.parametrize("active_stream", [False, True])
+def test_synthesis_deadline_cancels_active_or_stalled_http_stream(
+    documents, monkeypatch, active_stream,
+):
+    import asyncio
+    import time
+    import httpx
+    import document_answers
+    from chatbot_tech_doc import get_llm
+
+    library, _ = documents
+    original = get_llm("deepseek-r1:8b")
+    closed = []
+    clients = []
+    payloads = []
+
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.01 if active_stream else 10)
+                yield (json.dumps({
+                    "model": original.model,
+                    "message": {"role": "assistant", "content": "", "thinking": "reasoning"},
+                    "done": False,
+                }) + "\n").encode()
+
+        async def aclose(self):
+            closed.append(True)
+
+    def handle(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, stream=SlowStream())
+
+    def client_factory(kwargs):
+        client = ChatOllama(**kwargs)
+        client._async_client._client = httpx.AsyncClient(
+            base_url="http://localhost:11434", transport=httpx.MockTransport(handle),
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(document_answers.ChatOllama, "model_validate", client_factory)
+    run = synthesis.SynthesisRun(library, "deadline-test", 0.2, 80)
+    started = time.monotonic()
+    with pytest.raises(DocumentQueryError, match="time budget reached"):
+        run.generate(
+            original.bind(format=synthesis.OUTPUT_SCHEMA, reasoning=True),
+            synthesis.prompt_for("summarize", "Rent?", "input", [
+                {"label": 7, "text": "Rent monthly."},
+            ]),
+            {7}, 1800, stage="input", batch=1, stats={"requests": 0},
+            schema=synthesis.OUTPUT_SCHEMA,
+        )
+    assert time.monotonic() - started < 1
+    assert run.calls == 1 and len(payloads) == 1
+    assert closed
+    assert clients[0]._async_client._client.is_closed
+    assert not original._async_client._client.is_closed
+    assert payloads[0]["format"]["properties"]["findings"]["maxItems"] == 3
+    with closing(library.connect()) as connection:
+        assert connection.execute("SELECT count(*) FROM synthesis_checkpoints").fetchone()[0] == 0
+
+
+def test_synthesis_http_payload_preserves_schema_and_roles(
+    documents, monkeypatch, sync_ollama_transport,
+):
+    import httpx
+    from chatbot_tech_doc import get_llm
+
+    library, _ = documents
+    client = get_llm("qwen3.5:4b")
+    payloads = []
+
+    def handle(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "model": client.model, "message": {
+                "role": "assistant", "content": findings_message("Rent monthly.", [7]).text,
+            }, "done": True, "done_reason": "stop",
+        })
+
+    with httpx.Client(base_url="http://localhost:11434",
+                      transport=httpx.MockTransport(handle)) as transport:
+        monkeypatch.setattr(client._client, "_client", transport)
+        synthesis.SynthesisRun(library, None, 600, 80).generate(
+            client.bind(format=synthesis.OUTPUT_SCHEMA, reasoning=False),
+            synthesis.prompt_for("summarize", "Rent?", "input", [
+                {"label": 7, "text": "Rent monthly."},
+            ]),
+            {7}, 1800, stage="input", batch=1, stats={"requests": 0},
+            schema=synthesis.OUTPUT_SCHEMA,
+        )
+    assert len(payloads) == 1
+    schema = payloads[0]["format"]
+    assert schema["properties"]["findings"]["maxItems"] == 3
+    citations = schema["properties"]["findings"]["items"]["properties"]["citations"]
+    assert citations["type"] == "array" and citations["minItems"] == 1
+    assert citations["items"] == {"type": "integer", "enum": [7]}
+    assert [message["role"] for message in payloads[0]["messages"]] == ["system", "user"]
 
 
 @pytest.mark.parametrize("status", [-1, 500, 502, 503, 504])

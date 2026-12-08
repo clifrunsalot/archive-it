@@ -502,6 +502,14 @@ def main() -> int:
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     parser.add_argument("--log-config", type=Path, default=PROJECT_DIR / "logging.json")
     commands = parser.add_subparsers(dest="command", required=True)
+    install_medical = commands.add_parser(
+        "install-medical-model",
+        help="Download the pinned community MedGemma 1.5 4B Q4 model to local Ollama",
+    )
+    install_medical.add_argument(
+        "--accept-terms", action="store_true",
+        help="Accept https://developers.google.com/health-ai-developer-foundations/terms",
+    )
     ingest = commands.add_parser("ingest", help="Ingest files or immediate files in a folder")
     ingest.add_argument("paths", type=Path, nargs="+")
     commands.add_parser("list", help="List documents and latest extraction status as JSON")
@@ -549,6 +557,8 @@ def main() -> int:
     workspace.add_argument("--planner-model", default="qwen3.5:4b")
     workspace.add_argument("--embedding-model", default="nomic-embed-text")
     workspace.add_argument("--enumeration-model", default="qwen3.5:4b")
+    web = commands.add_parser("web", help="Start the local browser document interface")
+    web.add_argument("--port", type=int, default=8765)
     for command in ("index", "search", "ask", "plan", "chat", "summarize", "compare", "enumerate"):
         descriptions = {
             "ask": "Answer a question; calculations propose a reviewed-fact preview only",
@@ -600,7 +610,17 @@ def main() -> int:
     args = parser.parse_args()
     try:
         configure_logging(args.log_config)
+        if args.command == "install-medical-model":
+            from medical_model import ensure_medical_model
+            print(json.dumps(ensure_medical_model(
+                download=True, accept_terms=args.accept_terms,
+            )))
+            return 0
         library = DocumentLibrary(args.database)
+        if args.command == "web":
+            from document_web import serve
+            serve(library, args.port)
+            return 0
         if args.command == "workspace":
             from document_workspace import run_workspace
             from document_query import QuerySession, get_planner

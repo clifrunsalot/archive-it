@@ -1,4 +1,5 @@
 import json
+import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import Mock
@@ -8,7 +9,9 @@ import pytest
 from langchain_core.documents import Document
 from langchain_core.embeddings import FakeEmbeddings
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
+from langchain_ollama import ChatOllama
 
 import app_logging
 import chatbot_tech_doc as app
@@ -31,6 +34,7 @@ def configure(tmp_path: Path, **changes) -> Path:
     settings = {
         "level": "DEBUG", "file": "logs/test.log",
         "max_bytes": 5242880, "retained_files": 5,
+        "format": "text",
     }
     settings.update(changes)
     path = tmp_path / "logging.json"
@@ -40,7 +44,8 @@ def configure(tmp_path: Path, **changes) -> Path:
 
 def test_project_configuration_is_valid():
     settings = json.loads(app.LOG_CONFIG_PATH.read_text(encoding="utf-8"))
-    assert set(settings) == {"level", "file", "max_bytes", "retained_files"}
+    assert set(settings) == {"level", "file", "max_bytes", "retained_files", "format"}
+    assert settings["format"] == "json"
     assert settings["level"] in ("INFO", "DEBUG")
     assert isinstance(settings["file"], str) and settings["file"]
     assert type(settings["max_bytes"]) is int and settings["max_bytes"] >= 1024
@@ -57,6 +62,43 @@ def test_levels_and_format(tmp_path, level, includes_debug):
     assert "thread=" in text
     assert "Lifecycle event" in text
     assert ("Detailed event" in text) is includes_debug
+
+
+@pytest.mark.parametrize("omit_format", [False, True])
+def test_json_lines_format_is_default_and_preserves_nested_payload(tmp_path, omit_format):
+    if omit_format:
+        config = tmp_path / "logging.json"
+        config.write_text(json.dumps({
+            "level": "INFO", "file": "logs/test.log",
+            "max_bytes": 5242880, "retained_files": 5,
+        }))
+        path = app_logging.configure_logging(config)
+    else:
+        path = configure(tmp_path, format="json", level="INFO")
+    app_logging.LOGGER.info("Multiple\nlines")
+    payload = {"model": "test", "messages": [{"role": "user", "content": "Hello\nworld"}]}
+    app_logging.log_json_event("Test", "model_request", payload, request_id="request-1")
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    assert entries[1]["message"] == "Multiple\nlines"
+    assert entries[2]["payload"] == payload
+    assert entries[2]["event"] == "model_request"
+    assert entries[2]["request_id"] == "request-1"
+    assert entries[2]["level"] == "INFO"
+    assert entries[2]["logger"] == "archive_it"
+    assert entries[2]["pid"] > 0
+    assert entries[2]["timestamp"]
+    assert entries[2]["thread"]
+
+
+def test_format_switch_rotates_previous_output_without_mixing(tmp_path):
+    path = configure(tmp_path, format="text")
+    app_logging.LOGGER.info("Old text event")
+    configure(tmp_path, format="json")
+    assert "Old text event" in Path(str(path) + ".1").read_text()
+    assert all(json.loads(line) for line in path.read_text().splitlines())
+    configure(tmp_path, format="text")
+    assert json.loads(Path(str(path) + ".1").read_text().splitlines()[0])
+    assert "INFO archive_it" in path.read_text()
 
 
 def test_rotation_keeps_five_total_bounded_files(tmp_path):
@@ -88,6 +130,7 @@ def test_reconfiguration_replaces_handler(tmp_path):
     {"max_bytes": 0}, {"max_bytes": 1023}, {"max_bytes": True},
     {"retained_files": 1}, {"retained_files": -1}, {"retained_files": 5.0},
     {"extra": "invalid"},
+    {"format": "xml"}, {"format": None},
 ])
 def test_invalid_configuration_fails_explicitly(tmp_path, changes):
     previous_handlers = app_logging.LOGGER.handlers[:]
@@ -231,3 +274,177 @@ def test_runnable_configuration_forwarded(tmp_path):
 
     runnable = app.logged_runnable("Test stage", RunnableLambda(stage))
     assert runnable.invoke("unchanged", config={"configurable": {"test_flag": 42}}) == "unchanged"
+
+
+@pytest.mark.parametrize("deadline", [False, True])
+@pytest.mark.parametrize("buffered", [False, True])
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_ollama_json_capture_preserves_request_and_assembles_response(
+    tmp_path, deadline, buffered, output_format,
+):
+    from document_answers import invoke_with_deadline
+
+    log = configure(tmp_path, level="INFO", format=output_format)
+    received = []
+    chunks = [
+        {"model": "local-test", "message": {
+            "role": "assistant", "content": '{"result":', "thinking": "Consider evidence.",
+        }, "done": False},
+        {"model": "local-test", "message": {
+            "role": "assistant", "content": '"ok"}',
+        }, "done": True, "done_reason": "stop", "eval_count": 2},
+    ]
+
+    def transport(request):
+        received.append(json.loads(request.content))
+        body = b"\n".join(json.dumps(chunk).encode() for chunk in chunks) + b"\n"
+        return httpx.Response(
+            200, **({"content": body} if buffered else {"stream": httpx.ByteStream(body)}),
+            headers={"content-type": "application/x-ndjson"},
+        )
+
+    model = ChatOllama(
+        model="local-test", reasoning=True, temperature=0, num_predict=64,
+        client_kwargs={"transport": httpx.MockTransport(transport)},
+    ).bind(format={"type": "object", "properties": {"result": {"type": "string"}}})
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", "Return JSON."), ("human", "SECRET-QUESTION"),
+    ]).invoke({})
+    try:
+        if deadline:
+            response = invoke_with_deadline(model, prompt, 10, log_prompts=True)
+        else:
+            response = app.logged_runnable("Test model", model, log_prompts=True).invoke(prompt)
+        assert response.text == '{"result":"ok"}'
+        text = log.read_text()
+        decoder = json.JSONDecoder()
+        if output_format == "json":
+            entries = [json.loads(line) for line in text.splitlines()]
+            request_logs = [entry["payload"] for entry in entries
+                            if entry.get("event") == "model_request"]
+            response_logs = [entry["payload"] for entry in entries
+                             if entry.get("event") == "model_response"]
+        else:
+            request_logs = [
+                decoder.raw_decode(text[match.end():])[0]
+                for match in re.finditer(r"model_request[^\n]* json=\n", text)
+            ]
+            response_logs = [
+                decoder.raw_decode(text[match.end():])[0]
+                for match in re.finditer(r"model_response[^\n]* json=\n", text)
+            ]
+        assert request_logs == received
+        assert response_logs == [{
+            "model": "local-test", "message": {
+                "role": "assistant", "content": '{"result":"ok"}',
+                "thinking": "Consider evidence.",
+            }, "done": True, "done_reason": "stop", "eval_count": 2,
+        }]
+        if output_format == "json":
+            event = next(entry for entry in entries if entry.get("event") == "model_response")
+            assert event["capture_format"] == "assembled"
+            assert event["chunks"] == 2
+            assert event["stream_complete"] is True
+            assert "chunk" not in event
+        if output_format == "text":
+            assert re.search(r'model_request[^\n]* json=\n\{\n  "model": "local-test",', text)
+            assert '\n  "messages": [\n    {\n      "role": "system",' in text
+            assert re.search(r'model_response[^\n]*capture_format=assembled[^\n]* json=\n\{\n  "model": "local-test",', text)
+        assert received[0]["messages"][-1] == {"role": "user", "content": "SECRET-QUESTION"}
+        assert received[0]["format"]["type"] == "object"
+        assert received[0]["options"]["num_predict"] == 64
+        assert received[0]["stream"] is True
+        assert received[0]["think"] is True
+
+        size = len(text)
+        app.logged_runnable("Disabled model", model).invoke(prompt)
+        assert "SECRET-QUESTION" not in log.read_text()[size:]
+        assert "model_response" not in log.read_text()[size:]
+    finally:
+        model.bound._client.close()
+
+
+def test_json_capture_handles_split_unicode_and_preserves_stream_bytes(tmp_path):
+    log = configure(tmp_path, format="json")
+    capture = app_logging.ModelJSONCapture("Split stream")
+    original = '{"message":{"content":"caf\u00e9"}}\n'.encode()
+    split = original.index(b"\xc3") + 1
+
+    class SplitStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield original[:split]
+            yield original[split:]
+
+    stream = app_logging.CapturedSyncStream(
+        SplitStream(), capture,
+    )
+    assert b"".join(stream) == original
+    stream.close()
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    responses = [event for event in events if event.get("event") == "model_response"]
+    assert len(responses) == 1
+    assert responses[0]["payload"] == {
+        "message": {"content": "caf\u00e9"},
+    }
+    assert responses[0]["stream_complete"] is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_assembled_capture_logs_partial_response_on_close(tmp_path, asynchronous):
+    import asyncio
+
+    log = configure(tmp_path, format="json")
+    capture = app_logging.ModelJSONCapture("Interrupted stream")
+    first = b'{"message":{"role":"assistant","content":"partial","thinking":"reason"},"done":false}\n'
+    second = b'{"message":{"content":"discarded"}}\n'
+
+    class SyncStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield first
+            yield second
+
+    class AsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            yield second
+
+    async def consume_async():
+        stream = app_logging.CapturedAsyncStream(AsyncStream(), capture)
+        iterator = stream.__aiter__()
+        assert await anext(iterator) == first
+        await stream.aclose()
+        await stream.aclose()
+
+    if asynchronous:
+        asyncio.run(consume_async())
+    else:
+        stream = app_logging.CapturedSyncStream(SyncStream(), capture)
+        assert next(iter(stream)) == first
+        stream.close()
+        stream.close()
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    responses = [event for event in events if event.get("event") == "model_response"]
+    assert len(responses) == 1
+    assert responses[0]["stream_complete"] is False
+    assert responses[0]["chunks"] == 1
+    assert responses[0]["payload"]["message"] == {
+        "role": "assistant", "content": "partial", "thinking": "reason",
+    }
+
+
+def test_assembled_capture_coalesces_thousands_of_tokens_and_keeps_metadata(tmp_path):
+    log = configure(tmp_path, format="json")
+    capture = app_logging.ModelJSONCapture("Many tokens")
+    for _ in range(3000):
+        capture.record(b'{"message":{"role":"assistant","content":"x","thinking":"y"},"done":false}\n')
+    assert "model_response" not in log.read_text()
+    capture.record(b'{"model":"test","message":{"content":""},"done":true,"eval_count":3000}\n')
+    capture.record(b"", final=True)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    responses = [event for event in events if event.get("event") == "model_response"]
+    assert len(responses) == 1
+    event = responses[0]
+    assert event["chunks"] == 3001 and event["stream_complete"] is True
+    assert event["payload"]["eval_count"] == 3000
+    assert event["payload"]["message"]["content"] == "x" * 3000
+    assert event["payload"]["message"]["thinking"] == "y" * 3000

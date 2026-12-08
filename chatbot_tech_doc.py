@@ -1,6 +1,7 @@
 """Local, document-grounded chat with a validated persistent warning index."""
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Callable, TypeVar, TypedDict
 
-from app_logging import LOGGER, configure_logging, log_activity, log_failure
+from app_logging import LOGGER, configure_logging, log_activity, log_failure, log_prompt_content, log_json_event, model_capture_settings
 
 # Disable optional remote tracing before importing integrations.
 os.environ["LANGSMITH_TRACING"] = "false"
@@ -26,9 +27,11 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.prompt_values import ChatPromptValue
 from langchain_core.runnables import (
     Runnable,
     RunnableBranch,
+    RunnableBinding,
     RunnableConfig,
     RunnableLambda,
     RunnablePassthrough,
@@ -641,11 +644,30 @@ def append_sources(value: dict) -> str:
     )
 
 
-def logged_runnable(operation: str, runnable: Runnable[Input, Output]) -> Runnable[Input, Output]:
+def logged_runnable(
+    operation: str, runnable: Runnable[Input, Output], *, log_prompts: bool = False,
+) -> Runnable[Input, Output]:
     """Instrument a pipeline stage while forwarding its runnable configuration."""
     @log_activity(operation)
     def invoke(value: Input, config: RunnableConfig) -> Output:
-        result = runnable.invoke(value, config=config)
+        base = runnable.bound if isinstance(runnable, RunnableBinding) else runnable
+        if log_prompts and isinstance(base, ChatOllama):
+            client = ChatOllama.model_validate(model_capture_settings(base.model_dump(), operation))
+            request_model = (
+                runnable.model_copy(update={"bound": client})
+                if isinstance(runnable, RunnableBinding) else client
+            )
+            try:
+                result = request_model.invoke(value, config=config)
+            finally:
+                client._client.close()
+                asyncio.run(client._async_client.close())
+        else:
+            if log_prompts and isinstance(value, ChatPromptValue):
+                log_prompt_content(operation, value, stage="request")
+            result = runnable.invoke(value, config=config)
+            if log_prompts and isinstance(result, AIMessage):
+                log_json_event(operation, "application_response", result.model_dump(mode="json"))
         if isinstance(result, AIMessage):
             LOGGER.debug("%s output_chars=%d", operation, len(result.text))
             metadata = result.response_metadata
@@ -740,6 +762,11 @@ def get_llm(model: str = CHAT_MODEL, *, rewrite: bool = False) -> BaseChatModel:
         A chat client with explicit context, generation, and request limits,
         structured reasoning extraction, and proxy inheritance disabled.
     """
+    from medical_model import MEDICAL_MODEL, ensure_medical_model
+
+    medical = model == MEDICAL_MODEL
+    if medical:
+        ensure_medical_model()
     max_tokens = REWRITE_MAX_TOKENS if rewrite else 2048
     LOGGER.debug("Chat client timeout_seconds=%.1f context_tokens=8192 output_tokens=%d rewrite=%s",
                  REQUEST_TIMEOUT_SECONDS, max_tokens, rewrite)
@@ -749,7 +776,8 @@ def get_llm(model: str = CHAT_MODEL, *, rewrite: bool = False) -> BaseChatModel:
         temperature=0.0,
         num_ctx=8192,
         num_predict=max_tokens,
-        reasoning=not rewrite,
+        reasoning=False if medical else not rewrite,
+        keep_alive=0 if medical else None,
         client_kwargs={"timeout": REQUEST_TIMEOUT_SECONDS, "trust_env": False},
     )
 

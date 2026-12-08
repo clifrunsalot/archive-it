@@ -90,6 +90,131 @@ def test_field_heading_evidence_outranks_incidental_mentions(tmp_path, heading, 
     assert "123 Example Street" in captured[0] and "[1]" in result.answer
 
 
+def test_specific_prohibition_outranks_generic_use_headings(tmp_path):
+    store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
+    path = tmp_path / "rules.txt"
+    path.write_text(
+        "9. POSSESSION AND USE: The unit may be used only as a private residence.\n"
+        + "Other lease provisions apply. " * 30
+        + "\n18. ACCESS TO THE UNIT: Routine inspections are permitted.\n"
+        + "Other lease provisions apply. " * 30
+        + "\n41. USE OF PERSONAL INFORMATION: Account information is collected.\n"
+        + "Other lease provisions apply. " * 30
+        + "\nO. No immoral, improper, offensive, or unlawful use shall be made of any Unit; "
+        "and all laws, zoning ordinances and regulations shall be observed.\n"
+    )
+    identifier = store.ingest(path)
+    engine = search.DocumentSearch(store, ConceptEmbeddings(), "test")
+    engine.index([identifier])
+    question = "What are the warnings for immoral, offensive, and unlawful use of a unit?"
+    result = engine.search(question, [identifier], limit=1)
+    assert "No immoral, improper, offensive, or unlawful use" in result["passages"][0]["text"]
+
+    def answer(prompt):
+        assert "No immoral, improper, offensive, or unlawful use" in prompt.to_string()
+        return findings_message("Immoral, improper, offensive, or unlawful use is prohibited.")
+
+    result = engine.answer(question, RunnableLambda(answer), [identifier], limit=1)
+    assert "prohibited" in result.answer
+    assert not result.coverage["insufficient_evidence"]
+
+
+@pytest.mark.parametrize("question", [
+    "What does the lease indicate about excessive noise?",
+    "What does the lease say about excessive noise?",
+])
+def test_short_topic_question_retrieves_noise_clause_not_generic_lease_heading(tmp_path, question):
+    store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
+    path = tmp_path / "noise.txt"
+    path.write_text(
+        "28. RENEWAL LEASE: A renewal lease may be offered.\n"
+        + "General lease provisions apply. " * 50
+        + "\n1. LEASE DESCRIPTION: Residential lease details.\n"
+        + "General lease provisions apply. " * 50
+        + "\nN. Tenant shall ensure no noise emanates from the Unit or Automobile. "
+        "Loud music, excessive door slamming and banging, and other loud noise are prohibited.\n"
+    )
+    identifier = store.ingest(path)
+    engine = search.DocumentSearch(store, ConceptEmbeddings(), "test")
+    engine.index([identifier])
+    found = engine.search(question, [identifier], limit=1)
+    assert "excessive door slamming" in found["passages"][0]["text"]
+
+    def answer(prompt):
+        assert "excessive door slamming" in prompt.to_string()
+        return findings_message("Loud music, excessive door slamming and banging are prohibited.")
+
+    result = engine.answer(question, RunnableLambda(answer), [identifier], limit=1)
+    assert not result.coverage["insufficient_evidence"]
+
+
+def test_topic_question_ignores_query_wording_and_matches_es_plural(tmp_path):
+    store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
+    path = tmp_path / "satellite.txt"
+    path.write_text(
+        "33. RENEWAL LEASE: The lease may say something about renewal.\n"
+        + "General lease provisions apply. " * 120
+        + "\nSATELLITE ADDENDUM\nA satellite dish must not exceed one meter in diameter. "
+        "A satellite dish may not be installed on the roof or in common areas.\n"
+    )
+    identifier = store.ingest(path)
+    engine = search.DocumentSearch(store, ConceptEmbeddings(), "test")
+    engine.index([identifier])
+    question = "What does the lease say about satellite dishes?"
+    found = engine.search(question, [identifier], limit=1)
+    assert "one meter" in found["passages"][0]["text"]
+
+    def answer(prompt):
+        assert "one meter" in prompt.to_string()
+        return findings_message("A satellite dish must not exceed one meter in diameter.")
+
+    result = engine.answer(question, RunnableLambda(answer), [identifier], limit=1)
+    assert not result.coverage["insufficient_evidence"]
+
+
+@pytest.mark.parametrize("question", [
+    "What is the amount of security deposit required by the lease agreement?",
+    "What is the security deposit amount required in the lease agreement?",
+])
+def test_complete_topic_heading_and_value_outrank_incidental_term_coverage(tmp_path, question):
+    store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
+    path = tmp_path / "deposit.txt"
+    path.write_text(
+        "8. ADDITIONAL RENT: Security deposits required by the lease agreement "
+        "may be used for repairs.\n"
+        + "Other lease agreement provisions apply. " * 60
+        + "\n10. SECURITY DEPOSIT:\n"
+        + " " * 250
+        + "Tenant shall deposit with the Landlord a Security Deposit of "
+        "Five Hundred Dollars ($500.00) in an interest-bearing account.\n"
+        + "Other provisions apply. " * 40
+    )
+    identifier = store.ingest(path)
+    engine = search.DocumentSearch(store, ConceptEmbeddings(), "test")
+    engine.index([identifier])
+    found = engine.search(question, [identifier], limit=6)
+    assert any("$500.00" in record["text"] for record in found["passages"][:2])
+
+    def answer(prompt):
+        assert "$500.00" in prompt.to_string()
+        return findings_message("The security deposit is $500.00.")
+
+    result = engine.answer(
+        question, RunnableLambda(answer), [identifier],
+        search_questions=[question, "What is the security deposit amount?"],
+    )
+    assert not result.coverage["insufficient_evidence"]
+    assert "$500.00" in result.answer
+
+
+@pytest.mark.parametrize(("plural", "singular"), [
+    ("dishes", "dish"), ("watches", "watch"), ("boxes", "box"),
+    ("addresses", "address"), ("utilities", "utility"), ("leases", "lease"),
+])
+def test_field_terms_matches_regular_plural_forms(plural, singular):
+    assert search.field_terms(plural) == search.field_terms(singular)
+
+
 def test_address_query_omits_name_only_absence_when_matching_address_field_exists(tmp_path):
     store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
     path = tmp_path / "contacts.txt"
@@ -188,6 +313,30 @@ def test_search_many_prioritizes_unique_segments_before_overlapping_chunks(index
         "fee-1", "fee-3", "main-2", "fee-4",
     ]
     assert result["coverage"] == {"query": "main", "query_variants": 2}
+
+
+def test_search_many_keeps_matched_topic_heading_value_before_page_diversity(indexed, monkeypatch):
+    _, engine, ids = indexed
+    heading = {
+        "id": "heading", "document_id": ids[0], "version_id": 1, "segment": 7,
+        "text": "10. SECURITY DEPOSIT:\nTenant shall deposit Five",
+        "location": {"char_start": 100, "char_end": 500},
+    }
+    value = dict(
+        heading, id="value", text="Security Deposit of Five Hundred Dollars ($500.00)",
+        location={"char_start": 420, "char_end": 820},
+    )
+    unrelated = [
+        dict(heading, id=f"other-{i}", segment=i, text="Utility deposits required.")
+        for i in (8, 10, 11)
+    ]
+    monkeypatch.setattr(engine, "search", Mock(return_value={
+        "passages": [heading, value, *unrelated], "coverage": {},
+    }))
+    result = engine.search_many([
+        "What is the security deposit amount?", "What deposit does the lease require?",
+    ], ids[:1], limit=3)
+    assert [row["id"] for row in result["passages"]][:2] == ["heading", "value"]
 
 
 def test_search_many_keeps_termination_fee_continuations_ahead_of_other_segments(indexed, monkeypatch):
@@ -617,6 +766,32 @@ def test_exact_negative_rule_is_not_misclassified_as_inferred_information_absenc
     assert parse_focused_findings(response, [{"label": 1, "text": rule}], 12000) == rule + " [1]"
 
 
+@pytest.mark.parametrize("body", [
+    "Any method for installing or connecting a satellite dish that is not specified "
+    "must be preapproved in writing by the landlord and must not violate the lease terms.",
+    "Installation methods which are not listed shall require written approval.",
+])
+def test_conditional_approval_rule_is_not_information_absence(body):
+    from document_answers import parse_focused_findings
+
+    response = json.dumps({"status": "findings", "findings": [{
+        "support": [1], "text": body,
+    }]})
+    evidence = [{"label": 1, "text": "Any other installation method requires written approval."}]
+    assert parse_focused_findings(response, evidence, 12000) == body + " [1]"
+
+
+def test_conditional_rule_does_not_hide_unscoped_absence_in_same_finding():
+    from document_answers import parse_focused_findings, SynthesisValidationError
+
+    response = json.dumps({"status": "findings", "findings": [{
+        "support": [1], "text": "Methods that are not listed shall require approval, "
+        "but the document does not specify the landlord's address.",
+    }]})
+    with pytest.raises(SynthesisValidationError, match="unscoped_information_absence"):
+        parse_focused_findings(response, [{"label": 1, "text": "Approval is required."}], 12000)
+
+
 def test_absence_explicitly_scoped_to_contact_field_is_not_global():
     from document_answers import parse_focused_findings
 
@@ -746,7 +921,9 @@ def test_focused_answer_still_rejects_findings_over_schema_limit(indexed):
         engine.answer("Rules?", RunnableLambda(model), ids[:1])
     assert model.call_count == 2
 
-def test_focused_ollama_uses_schema_without_changing_client_defaults(indexed, monkeypatch):
+def test_focused_ollama_uses_schema_without_changing_client_defaults(
+    indexed, monkeypatch, sync_ollama_deadline,
+):
     from chatbot_tech_doc import get_llm
     from document_answers import focused_schema
     from langchain_ollama import ChatOllama
@@ -767,12 +944,21 @@ def test_focused_ollama_uses_schema_without_changing_client_defaults(indexed, mo
     assert model.reasoning is True
 
 
+@pytest.fixture
+def sync_ollama_deadline(monkeypatch):
+    def invoke(model, prompt, seconds, **kwargs):
+        assert seconds == search.ANSWER_REQUEST_TIMEOUT_SECONDS
+        return model.invoke(prompt)
+
+    monkeypatch.setattr("document_answers.invoke_with_deadline", invoke)
+
+
 @pytest.mark.parametrize("name,budgets", [
-    ("deepseek-r1:8b", [2048, 4096]),
+    ("deepseek-r1:8b", [2048, 2048]),
     ("qwen3.5:4b", [2048, 2048]),
 ])
 def test_focused_truncation_retry_budget_is_bounded_and_model_specific(
-    indexed, monkeypatch, name, budgets,
+    indexed, monkeypatch, name, budgets, sync_ollama_deadline,
 ):
     from chatbot_tech_doc import get_llm
     from document_answers import focused_schema
@@ -792,11 +978,17 @@ def test_focused_truncation_retry_budget_is_bounded_and_model_specific(
     assert "Pets require consent." in result.answer
     assert [call.kwargs["options"]["num_predict"] for call in chat.call_args_list] == budgets
     assert all(call.kwargs["format"] == focused_schema(result.evidence) for call in chat.call_args_list)
-    assert all(call.kwargs["think"] is (name == "deepseek-r1:8b") for call in chat.call_args_list)
+    assert chat.call_args_list[0].kwargs["think"] is (name == "deepseek-r1:8b")
+    assert chat.call_args_list[1].kwargs["think"] is False
+    expected_models = [name, "qwen3.5:4b"]
+    assert [call.kwargs["model"] for call in chat.call_args_list] == expected_models
+    if name.startswith("deepseek"):
+        assert result.coverage["answer_model_fallback"] == "qwen3.5:4b"
+        assert "Recovery notice" in result.answer
     assert model.num_predict == 2048 and model.reasoning is True
 
 
-def test_deepseek_nontruncation_retry_does_not_increase_output_budget(indexed, monkeypatch):
+def test_deepseek_nontruncation_retry_increases_output_budget(indexed, monkeypatch, sync_ollama_deadline):
     from chatbot_tech_doc import get_llm
 
     _, engine, ids = indexed
@@ -811,10 +1003,12 @@ def test_deepseek_nontruncation_retry_does_not_increase_output_budget(indexed, m
     monkeypatch.setattr(model._client, "chat", chat)
     result = engine.answer("Pets?", model, ids[:1])
     assert result.coverage["model_requests"] == 2
-    assert [call.kwargs["options"]["num_predict"] for call in chat.call_args_list] == [2048, 2048]
+    assert [call.kwargs["options"]["num_predict"] for call in chat.call_args_list] == [2048, 4096]
 
 
-def test_deepseek_reasoning_is_accounted_for_but_not_logged_or_published(indexed, monkeypatch, caplog):
+def test_deepseek_reasoning_is_accounted_for_but_not_logged_or_published(
+    indexed, monkeypatch, caplog, sync_ollama_deadline,
+):
     from chatbot_tech_doc import get_llm
 
     _, engine, ids = indexed
@@ -834,7 +1028,7 @@ def test_deepseek_reasoning_is_accounted_for_but_not_logged_or_published(indexed
     assert model.num_predict == 2048
 
 
-def test_deepseek_repeated_truncation_publishes_nothing(indexed, monkeypatch):
+def test_deepseek_repeated_truncation_publishes_nothing(indexed, monkeypatch, sync_ollama_deadline):
     from chatbot_tech_doc import get_llm
 
     _, engine, ids = indexed
@@ -847,7 +1041,63 @@ def test_deepseek_repeated_truncation_publishes_nothing(indexed, monkeypatch):
     monkeypatch.setattr(model._client, "chat", chat)
     with pytest.raises(library.DocumentQueryError, match="truncated_output.*one corrective retry"):
         engine.answer("Pets?", model, ids[:1])
-    assert [call.kwargs["options"]["num_predict"] for call in chat.call_args_list] == [2048, 4096]
+    assert [call.kwargs["model"] for call in chat.call_args_list] == [
+        "deepseek-r1:8b", "qwen3.5:4b",
+    ]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "truncated"])
+def test_focused_recovery_preserves_evidence_capture_and_deadline(indexed, monkeypatch, failure):
+    from chatbot_tech_doc import get_llm
+
+    _, engine, ids = indexed
+    calls = []
+
+    def invoke(model, prompt, seconds, **kwargs):
+        calls.append((model, prompt, seconds, kwargs))
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise TimeoutError
+            return AIMessage(content="", response_metadata={"done_reason": "length"})
+        return findings_message("Pets require consent.")
+
+    monkeypatch.setattr("document_answers.invoke_with_deadline", invoke)
+    result = engine.answer("Pets?", get_llm("deepseek-r1:8b"), ids[:1], log_prompts=True)
+    assert len(calls) == result.coverage["model_requests"] == 2
+    assert calls[0][0].bound.model == "deepseek-r1:8b"
+    assert calls[1][0].bound.model == "qwen3.5:4b"
+    assert calls[1][0].kwargs["reasoning"] is False
+    assert calls[0][0].kwargs["format"] == calls[1][0].kwargs["format"]
+    for _, prompt, seconds, kwargs in calls:
+        assert seconds == search.ANSWER_REQUEST_TIMEOUT_SECONDS
+        assert kwargs["log_prompts"] is True
+        assert result.evidence[0]["text"] in prompt.to_string()
+    assert result.coverage["answer_model_fallback"] == "qwen3.5:4b"
+    assert "Recovery notice" in result.answer
+    assert "Pets require consent." in result.answer
+
+
+@pytest.mark.parametrize("failure", ["timeout", "bad_citation"])
+def test_focused_failed_recovery_is_explicit_and_never_retries_indefinitely(
+    indexed, monkeypatch, failure,
+):
+    from chatbot_tech_doc import get_llm
+
+    _, engine, ids = indexed
+    calls = []
+
+    def invoke(model, prompt, seconds, **kwargs):
+        calls.append(model.bound.model)
+        if len(calls) == 1 or failure == "timeout":
+            raise TimeoutError
+        return findings_message("Unsupported answer", [999])
+
+    monkeypatch.setattr("document_answers.invoke_with_deadline", invoke)
+    with pytest.raises(library.DocumentQueryError, match=(
+        "deadline reached" if failure == "timeout" else "citations_outside_batch"
+    )):
+        engine.answer("Pets?", get_llm("deepseek-r1:8b"), ids[:1])
+    assert calls == ["deepseek-r1:8b", "qwen3.5:4b"]
 
 
 @pytest.mark.skipif(os.environ.get("RUN_OLLAMA_TESTS") != "1", reason="Enable local DeepSeek date answer")
