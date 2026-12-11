@@ -13,6 +13,8 @@ from uuid import uuid4
 import httpx
 from langchain_core.prompt_values import ChatPromptValue
 
+from document_cancellation import RequestCancelled
+
 LOGGER = logging.getLogger("archive_it")
 LOGGER.addHandler(logging.NullHandler())
 LOGGER.propagate = False
@@ -127,7 +129,19 @@ class ModelJSONCapture:
         self.emitted = False
 
     def request(self, request: httpx.Request) -> None:
-        log_json_event(self.operation, "model_request", json.loads(request.content),
+        def redact_images(value: object) -> object:
+            if isinstance(value, dict):
+                return {
+                    key: "[image data redacted]" if key == "images" else redact_images(item)
+                    for key, item in value.items()
+                }
+            if isinstance(value, list):
+                return [redact_images(item) for item in value]
+            if isinstance(value, str) and value.startswith("data:image/"):
+                return "[image data redacted]"
+            return value
+
+        log_json_event(self.operation, "model_request", redact_images(json.loads(request.content)),
                        request_id=self.request_id)
 
     async def async_request(self, request: httpx.Request) -> None:
@@ -259,6 +273,9 @@ def log_activity(operation: str) -> Callable[[Callable[P, T]], Callable[P, T]]:
             LOGGER.debug("%s started", operation)
             try:
                 result = function(*args, **kwargs)
+            except RequestCancelled:
+                LOGGER.info("%s cancelled", operation)
+                raise
             except Exception as error:
                 log_failure(operation, error)
                 raise

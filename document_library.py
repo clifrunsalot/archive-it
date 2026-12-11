@@ -502,6 +502,10 @@ def main() -> int:
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     parser.add_argument("--log-config", type=Path, default=PROJECT_DIR / "logging.json")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "qualify-vision",
+        help="Benchmark installed vision models on labeled synthetic invoice fields",
+    )
     install_medical = commands.add_parser(
         "install-medical-model",
         help="Download the pinned community MedGemma 1.5 4B Q4 model to local Ollama",
@@ -617,6 +621,11 @@ def main() -> int:
             )))
             return 0
         library = DocumentLibrary(args.database)
+        if args.command == "qualify-vision":
+            from document_vision_benchmark import qualify
+            result = qualify(library)
+            print(json.dumps(result, indent=2))
+            return 0 if result["selected_model"] is not None else 1
         if args.command == "web":
             from document_web import serve
             serve(library, args.port)

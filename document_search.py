@@ -15,6 +15,7 @@ from langchain_ollama import ChatOllama
 
 from app_logging import LOGGER, log_activity
 from chatbot_tech_doc import REWRITE_MODEL
+from document_cancellation import check_cancelled
 from document_library import DocumentLibrary, DocumentSnapshot, DocumentQueryError
 from document_answers import (
     FOCUSED_SCHEMA, INFORMATION_ABSENCE, SynthesisValidationError, focused_schema, generate,
@@ -156,7 +157,7 @@ ANSWER_PROMPT = ChatPromptTemplate.from_messages([
      "Preserve extraction limitations. "
      "Return one JSON object with status and findings. Status is findings or "
      "no_relevant_evidence. Findings is an array of at most eight objects, each with "
-     "support (integer source labels) and text (your answer, at most 1000 characters). "
+     "support (array of integer labels) and text (your answer, at most 1000 characters). "
      "For each finding, select integer passage "
      "labels in support, then write text without inline citations. The application attaches "
      "the original passages; do not copy quotes into support. "
@@ -242,7 +243,7 @@ class AnswerResult:
         documents = self.coverage["documents"]
         warnings = []
         for document in documents:
-            if document["quality"]["status"] != "complete" or document["quality"]["issues"]:
+            if document["quality"]["status"] not in ("complete", "extracted") or document["quality"]["issues"]:
                 warnings.append(
                     f"version {document['version_id']}: extraction requires review"
                 )
@@ -405,6 +406,7 @@ class DocumentSearch:
             elif settings is not None:
                 dimensions = settings["dimensions"]
             for snapshot in snapshots:
+                check_cancelled()
                 previous = connection.execute(
                     "SELECT passage_count FROM search_versions WHERE version_id=?", (snapshot.version_id,),
                 ).fetchone()
@@ -412,7 +414,11 @@ class DocumentSearch:
                     actual = connection.execute(
                         "SELECT COUNT(*) FROM search_passages WHERE version_id=?", (snapshot.version_id,),
                     ).fetchone()[0]
-                    if actual != previous["passage_count"]:
+                    fts_count = connection.execute(
+                        "SELECT COUNT(*) FROM search_fts JOIN search_passages p ON p.id=search_fts.id "
+                        "WHERE p.version_id=?", (snapshot.version_id,),
+                    ).fetchone()[0]
+                    if actual != previous["passage_count"] or fts_count != actual:
                         raise DocumentQueryError("Search records are incomplete. Run index --rebuild.")
                     reused += 1
                     continue
@@ -420,8 +426,10 @@ class DocumentSearch:
                 if not passages:
                     raise DocumentQueryError("Extracted version contains no indexable passages.")
                 for start in range(0, len(passages), 32):
+                    check_cancelled()
                     batch = passages[start:start + 32]
                     vectors = self.embedding.embed_documents([passage.embedding_text for passage in batch])
+                    check_cancelled()
                     if len(vectors) != len(batch):
                         raise DocumentQueryError("Embedding service returned an incorrect number of vectors.")
                     for passage, vector in zip(batch, vectors):
@@ -440,6 +448,7 @@ class DocumentSearch:
             if dimensions is not None:
                 connection.execute("INSERT OR REPLACE INTO search_settings VALUES (1, ?, ?)",
                                    (self.profile, dimensions))
+            check_cancelled()
         LOGGER.info("Personal search index completed indexed_versions=%d reused_versions=%d", indexed, reused)
         return {"indexed_versions": indexed, "reused_versions": reused}
 
@@ -719,6 +728,7 @@ class DocumentSearch:
         self, question: str, model: Runnable, document_ids: list[str] | None = None,
         *, limit: int = 6, search_question: str | None = None,
         search_questions: list[str] | None = None, log_prompts: bool = False,
+        prepared_sources: list[dict] | None = None,
     ) -> AnswerResult:
         report_progress("retrieving evidence")
         question = validate_question(question, limit)
@@ -729,6 +739,26 @@ class DocumentSearch:
         )
         queries = search_questions or [search_question or question]
         result = self.search_many(queries, document_ids, limit=limit)
+        if prepared_sources is not None:
+            merged = []
+            seen = set()
+            for record in [*prepared_sources[:max(1, limit // 2)], *result["passages"]]:
+                location = record["location"]
+                key = (record["document_id"], record["version_id"], record["segment"],
+                       location.get("char_start"), location.get("char_end"))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(record)
+            result["passages"] = merged[:limit]
+            result["coverage"] = dict(
+                result["coverage"], prepared_notes_used=True, exhaustive=False,
+                prepared_notes_are_candidates=True,
+                documents=[{
+                    "version_id": snapshot.version_id,
+                    "quality": {key: snapshot.extraction[key] for key in ("status", "issues", "ocr_used")},
+                    "latest_attempt_status": snapshot.latest_attempt_status,
+                } for snapshot in self.library.snapshots(document_ids)],
+            )
         passages = filter_address_name_field_distractors(question, result["passages"])
         excluded_name_fields = len(result["passages"]) - len(passages)
         if not passages:

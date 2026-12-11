@@ -364,15 +364,21 @@ class QuerySession:
     @log_activity("Personal planned query execution")
     def execute(
         self, question: str, presentation: Presentation | None = None, *,
-        log_prompts: bool = False,
+        log_prompts: bool = False, use_prepared_notes: bool = False,
     ) -> str:
         if question.startswith("/facts-"):
+            if use_prepared_notes:
+                raise DocumentQueryError("Prepared notes cannot be used for fact commands.")
             return self.fact_command(question)
         self.pending_fact_query = None
         plan = self.plan(question, presentation, log_prompts=log_prompts)
         if plan.clarification:
+            if use_prepared_notes:
+                self.previous_result = None
             return "Clarification needed: " + plan.clarification
         if plan.filters and plan.intent not in ("aggregate", "fact_query"):
+            if use_prepared_notes:
+                self.previous_result = None
             return "Not supported yet: date, tag, party, and historical-version filters. " \
                 "Select documents explicitly with --document or /select; no query was executed."
         if (plan.intent in {"search", "explain", "extract_fact", "advice"}
@@ -385,6 +391,11 @@ class QuerySession:
             if named_summary_scope(question) is not None:
                 plan.intent = "summarize"
                 plan.search_question = question.strip()
+        if use_prepared_notes and plan.intent not in ("explain", "extract_fact"):
+            raise DocumentQueryError(
+                "Prepared notes support focused questions only, not summaries, comparisons, "
+                "exhaustive lists, calculations, or advice."
+            )
         if plan.intent in ("aggregate", "fact_query"):
             self.previous_plan = None
             self.previous_result = None
@@ -473,11 +484,19 @@ class QuerySession:
                 or "No indexed passages are available.", evidence, found["coverage"],
             )
         else:
+            prepared = {}
+            if use_prepared_notes:
+                if not plan.document_ids:
+                    raise DocumentQueryError("Select documents explicitly to use prepared notes.")
+                from document_prepared import prepared_sources
+                prepared["prepared_sources"] = prepared_sources(
+                    self.search.library, self.search, self.model, answer_question, plan.document_ids,
+                )
             try:
                 result = self.search.answer(
                     answer_question, self.model, plan.document_ids,
                     limit=self.limit, search_questions=search_questions,
-                    log_prompts=log_prompts,
+                    log_prompts=log_prompts, **prepared,
                 )
             except DocumentQueryError as error:
                 fallback_model = self.enumeration_model
@@ -495,7 +514,7 @@ class QuerySession:
                 result = self.search.answer(
                     answer_question, fallback_model, plan.document_ids,
                     limit=self.limit, search_questions=search_questions,
-                    log_prompts=log_prompts,
+                    log_prompts=log_prompts, **prepared,
                 )
                 result.coverage["model_requests"] = result.coverage.get("model_requests", 0) + 2
                 result.coverage["answer_model_fallback"] = model_name(fallback_model)

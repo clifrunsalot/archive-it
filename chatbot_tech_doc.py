@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, TypeVar, TypedDict
 
 from app_logging import LOGGER, configure_logging, log_activity, log_failure, log_prompt_content, log_json_event, model_capture_settings
+from document_cancellation import check_cancelled
 
 # Disable optional remote tracing before importing integrations.
 os.environ["LANGSMITH_TRACING"] = "false"
@@ -650,6 +651,7 @@ def logged_runnable(
     """Instrument a pipeline stage while forwarding its runnable configuration."""
     @log_activity(operation)
     def invoke(value: Input, config: RunnableConfig) -> Output:
+        check_cancelled()
         base = runnable.bound if isinstance(runnable, RunnableBinding) else runnable
         if log_prompts and isinstance(base, ChatOllama):
             client = ChatOllama.model_validate(model_capture_settings(base.model_dump(), operation))
@@ -668,6 +670,7 @@ def logged_runnable(
             result = runnable.invoke(value, config=config)
             if log_prompts and isinstance(result, AIMessage):
                 log_json_event(operation, "application_response", result.model_dump(mode="json"))
+        check_cancelled()
         if isinstance(result, AIMessage):
             LOGGER.debug("%s output_chars=%d", operation, len(result.text))
             metadata = result.response_metadata

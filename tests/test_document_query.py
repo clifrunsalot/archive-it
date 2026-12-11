@@ -63,6 +63,38 @@ def test_factual_plan_uses_original_question_if_model_omits_search_intent(sessio
     assert result.search_question == "What is the monthly rent?"
 
 
+def test_prepared_notes_are_opt_in_and_keep_focused_answer_path(session, monkeypatch):
+    from document_synthesis import records_for
+
+    service, _, _, identifier = session
+    records = records_for(service.search.library.snapshots([identifier]))
+    lookup = Mock(return_value=records)
+    monkeypatch.setattr("document_prepared.prepared_sources", lookup)
+    result = service.execute("What is the monthly rent?", use_prepared_notes=True)
+    assert "$1200" in result
+    assert service.previous_result.coverage["prepared_notes_used"]
+    lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("intent", ["summarize", "compare", "enumerate", "aggregate", "advice"])
+def test_prepared_notes_cannot_bypass_query_capability_gates(session, intent):
+    service, planner, answer, _ = session
+    planner.return_value = plan_message(intent=intent)
+    with pytest.raises(DocumentQueryError, match="focused questions only"):
+        service.execute("What is the monthly rent?", use_prepared_notes=True)
+    answer.assert_not_called()
+
+
+def test_prepared_clarification_does_not_reuse_previous_answer(session):
+    service, planner, _, _ = session
+    service.execute("What is the monthly rent?")
+    assert service.previous_result is not None
+    planner.return_value = plan_message(filters=["date"])
+    result = service.execute("When is the pool open?", use_prepared_notes=True)
+    assert result.startswith("Not supported yet:")
+    assert service.previous_result is None
+
+
 def test_focused_liability_question_does_not_scan_whole_document(session, monkeypatch):
     service, planner, _, _ = session
     question = "Who is liable for damages caused by mold?"

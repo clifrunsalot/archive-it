@@ -19,6 +19,7 @@ from document_answers import (
     FINAL_SCHEMA, OUTPUT_SCHEMA, SynthesisRetryError, SynthesisTruncatedError, SynthesisValidationError,
     cited_labels, generate, parse_findings, truncation_retry_model, validate_cited_dates,
 )
+from document_cancellation import check_cancelled
 from document_inventory import (
     INVENTORY_SCHEMA, consolidate_inventory, filter_explicit_amenities,
     inventory_schema, parse_inventory, render_inventory,
@@ -70,6 +71,13 @@ ENUMERATION_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
+def note_findings(text: str) -> list[dict]:
+    return [{
+        "text": re.sub(r"\s*\[\d+\]", "", line).strip(),
+        "citations": sorted(cited_labels(line)),
+    } for line in re.split(r"(?<=\d\])\n", text) if line.strip()]
+
+
 def prompt_for(
     operation: str, question: str, stage: str, records: list[dict], *, medical: bool = False,
 ):
@@ -81,10 +89,7 @@ def prompt_for(
         if "document" in item:
             item["document"] = f"D{documents.index(record['document']) + 1}"
         if "label" not in item:
-            item["findings"] = [{
-                "text": re.sub(r"\s*\[\d+\]", "", line).strip(),
-                "citations": sorted(cited_labels(line)),
-            } for line in re.split(r"(?<=\d\])\n", item.pop("text")) if line.strip()]
+            item["findings"] = note_findings(item.pop("text"))
         compact.append(item)
     instructions = (
         "Return one finding per item, up to 16. Names, conditions and uncertainty each at most "
@@ -134,8 +139,30 @@ class SynthesisRun:
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS synthesis_checkpoints "
                     "(key TEXT PRIMARY KEY, text TEXT NOT NULL, no_relevant INTEGER NOT NULL)")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS synthesis_splits (key TEXT PRIMARY KEY)")
+
+    def split_key(self, stage: str, prompt) -> str:
+        return hashlib.sha256(json.dumps({
+            "protocol": "split-v1", "profile": self.profile, "stage": stage,
+            "prompt": prompt.to_string(),
+        }, sort_keys=True).encode()).hexdigest()
+
+    def was_split(self, key: str) -> bool:
+        if self.profile is None:
+            return False
+        with closing(self.library.connect()) as connection:
+            return connection.execute(
+                "SELECT 1 FROM synthesis_splits WHERE key=?", (key,)
+            ).fetchone() is not None
+
+    def remember_split(self, key: str) -> None:
+        if self.profile is not None:
+            with closing(self.library.connect()) as connection, connection:
+                connection.execute("INSERT OR IGNORE INTO synthesis_splits VALUES (?)", (key,))
 
     def before_call(self) -> None:
+        check_cancelled()
         elapsed = monotonic() - self.started
         if self.calls >= self.max_calls or elapsed >= self.max_seconds:
             LOGGER.warning("Synthesis budget reached calls=%d elapsed_seconds=%.1f",
@@ -155,21 +182,31 @@ class SynthesisRun:
                  response_parser: Callable[[str], str] | None = None,
                  quote_sources: dict[int, dict] | None = None,
                  date_sources: dict[int, dict] | None = None) -> str:
+        check_cancelled()
         response_schema = schema or (FINAL_SCHEMA if stage == "final" else OUTPUT_SCHEMA)
         if quote_sources is not None:
             response_schema = inventory_schema(quote_sources)
-        key = hashlib.sha256(json.dumps({
+        key_data = {
             "protocol": "checkpoint-v1", "profile": self.profile,
             "prompt": prompt.to_string(), "allowed": sorted(allowed),
             "max_chars": max_chars, "allow_no_relevant": allow_no_relevant,
             "schema": response_schema,
             **({"date_support_v1": {label: record["text"] for label, record in date_sources.items()}}
                if date_sources is not None else {}),
-        }, sort_keys=True).encode()).hexdigest()
+        }
+        key = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()
         if self.profile is not None:
             with closing(self.library.connect()) as connection:
                 row = connection.execute(
                     "SELECT text,no_relevant FROM synthesis_checkpoints WHERE key=?", (key,)).fetchone()
+                if row is None and response_parser is None and stage != "final" and response_schema == OUTPUT_SCHEMA:
+                    old_data = dict(key_data)
+                    old_schema = json.loads(json.dumps(response_schema))
+                    old_schema["properties"]["findings"]["items"]["properties"]["text"]["maxLength"] = 350
+                    old_data["schema"] = old_schema
+                    old_key = hashlib.sha256(json.dumps(old_data, sort_keys=True).encode()).hexdigest()
+                    row = connection.execute(
+                        "SELECT text,no_relevant FROM synthesis_checkpoints WHERE key=?", (old_key,)).fetchone()
             if row is not None:
                 text, no_relevant = row
                 if not isinstance(text, str):
@@ -195,12 +232,22 @@ class SynthesisRun:
                         raise DocumentQueryError(
                             f"Synthesis checkpoint is invalid reason={error}; no result published."
                         ) from error
-                stats["last_no_relevant"] = no_relevant
-                if no_relevant:
-                    stats["no_relevant_results"] = stats.get("no_relevant_results", 0) + 1
-                self.reused += 1
-                LOGGER.debug("Synthesis checkpoint reused stage=%s batch=%s", stage, batch)
-                return text
+                compatible = True
+                if response_parser is None and not no_relevant:
+                    try:
+                        parse_findings(json.dumps({"status": "findings", "findings": note_findings(text)}),
+                                       allowed, max_chars, max_findings=max_findings)
+                    except SynthesisValidationError as error:
+                        LOGGER.warning("Synthesis checkpoint requires regeneration stage=%s batch=%s reason=%s",
+                                       stage, batch, error)
+                        compatible = False
+                if compatible:
+                    stats["last_no_relevant"] = no_relevant
+                    if no_relevant:
+                        stats["no_relevant_results"] = stats.get("no_relevant_results", 0) + 1
+                    self.reused += 1
+                    LOGGER.debug("Synthesis checkpoint reused stage=%s batch=%s", stage, batch)
+                    return text
         if isinstance(model, RunnableBinding) and isinstance(model.bound, ChatOllama):
             bound_schema = json.loads(json.dumps(response_schema))
             if schema == INVENTORY_SCHEMA:
@@ -588,9 +635,15 @@ def synthesize(
 
     def notes_batch(batch: list[dict], batch_id: str) -> list[tuple[str, bool, set[int]]]:
         labels = {record["label"] for record in batch}
+        prompt = make_prompt(operation, question, stage, batch)
+        split_key = run.split_key("input", prompt)
+        if len(batch) > 1 and run.was_split(split_key):
+            middle = len(batch) // 2
+            return (notes_batch(batch[:middle], f"{batch_id}a")
+                    + notes_batch(batch[middle:], f"{batch_id}b"))
         try:
             text = run.generate(
-                model, make_prompt(operation, question, stage, batch),
+                model, prompt,
                 labels, MAX_NOTE_CHARS,
                 stage="input", batch=batch_id, stats=stats,
                 schema=OUTPUT_SCHEMA, max_findings=3,
@@ -601,7 +654,8 @@ def synthesize(
         except (SynthesisRetryError, SynthesisTruncatedError) as error:
             cause = error.__cause__
             if (len(batch) == 1 or not isinstance(cause, SynthesisValidationError)
-                    or str(cause) not in ("invalid_schema", "missing_citations", "truncated_output")):
+                    or str(cause) not in ("invalid_json", "invalid_schema", "missing_citations",
+                                          "truncated_output", "output_size_limit", "finding_size_limit")):
                 raise
             middle = len(batch) // 2
             LOGGER.warning(
@@ -609,6 +663,7 @@ def synthesize(
                 "reason=%s records=%d left=%d right=%d",
                 batch_id, cause, len(batch), middle, len(batch) - middle,
             )
+            run.remember_split(split_key)
             return (notes_batch(batch[:middle], f"{batch_id}a")
                     + notes_batch(batch[middle:], f"{batch_id}b"))
 
@@ -664,6 +719,7 @@ def synthesize(
             s.document_id for s in snapshots
             if not any(note["document"] == s.document_id for note in notes)
         ]
+    segmented_final = False
     while operation != "enumerate" and len(pack_records(notes, operation, question, final_stage)) > 1:
         groups = [
             group for snapshot in snapshots
@@ -673,16 +729,64 @@ def synthesize(
         if len(groups) >= len(notes) or levels >= 8:
             raise DocumentQueryError("Cited synthesis notes cannot fit without losing coverage. Narrow the request.")
         reduced = []
-        for index, group in enumerate(groups, 1):
+        def reduce_group(group: list[dict], batch_id: str) -> list[dict]:
             allowed = set().union(*(cited_labels(n["text"]) for n in group))
+            reduction_stage = f"reduce_{levels + 1}"
+            prompt = make_prompt(operation, question, reduce_stage, group)
+            split_key = run.split_key(reduction_stage, prompt)
+
+            def split_group() -> tuple[list[dict], list[dict]] | None:
+                if len(group) > 1:
+                    middle = len(group) // 2
+                    return group[:middle], group[middle:]
+                findings = re.split(r"(?<=\d\])\n", group[0]["text"])
+                if len(findings) < 2:
+                    return None
+                middle = len(findings) // 2
+                return ([{**group[0], "text": "\n".join(findings[:middle])}],
+                        [{**group[0], "text": "\n".join(findings[middle:])}])
+
+            if run.was_split(split_key):
+                parts = split_group()
+                if parts is None:
+                    raise DocumentQueryError("Synthesis split checkpoint cannot be applied.")
+                return (reduce_group(parts[0], f"{batch_id}a")
+                        + reduce_group(parts[1], f"{batch_id}b"))
+            try:
+                text = run.generate(
+                    model, prompt, allowed, MAX_NOTE_CHARS,
+                    stage=reduction_stage, batch=batch_id, stats=stats,
+                    allow_no_relevant=not any(n["relevant"] for n in group),
+                    date_sources=by_label,
+                )
+                return [{"document": group[0]["document"], "text": text,
+                         "relevant": not bool(stats["last_no_relevant"])}]
+            except (SynthesisRetryError, SynthesisTruncatedError) as error:
+                cause = error.__cause__
+                if (not isinstance(cause, SynthesisValidationError)
+                        or str(cause) not in ("invalid_json", "invalid_schema", "missing_citations",
+                                              "truncated_output", "output_size_limit", "finding_size_limit")):
+                    raise
+                parts = split_group()
+                if parts is None:
+                    raise
+                LOGGER.warning("Synthesis reduction split stage=%s batch=%s reason=%s records=%d",
+                               reduction_stage, batch_id, cause, len(group))
+                run.remember_split(split_key)
+                return (reduce_group(parts[0], f"{batch_id}a")
+                        + reduce_group(parts[1], f"{batch_id}b"))
+
+        for index, group in enumerate(groups, 1):
             run.progress(f"reduce_{levels + 1}", index - 1, len(groups))
-            text = run.generate(model, make_prompt(operation, question, reduce_stage, group),
-                            allowed, MAX_NOTE_CHARS,
-                            stage=f"reduce_{levels + 1}", batch=index, stats=stats,
-                            allow_no_relevant=not any(n["relevant"] for n in group),
-                            date_sources=by_label)
-            reduced.append({"document": group[0]["document"], "text": text,
-                            "relevant": not bool(stats["last_no_relevant"])})
+            reduced.extend(reduce_group(group, str(index)))
+        if reduced == notes:
+            if operation == "summarize":
+                levels += 1
+                segmented_final = True
+                break
+            raise DocumentQueryError(
+                "Synthesis reduction made no progress without losing coverage. "
+                "Try a narrower request or a different model. No completed result published.")
         notes = reduced
         levels += 1
         LOGGER.debug("Synthesis reduction level=%d notes=%d", levels, len(notes))
@@ -707,16 +811,28 @@ def synthesize(
             }
             answer = ""
     elif operation != "enumerate" and notes:
-        allowed = set().union(*(cited_labels(n["text"]) for n in notes))
-        run.progress("final", 0, 1)
-        answer = run.generate(final_model, make_prompt(operation, question, final_stage, notes),
-                              allowed, MAX_ANSWER_CHARS, stage="final", batch=1, stats=stats,
-                              max_findings=FINAL_SCHEMA["properties"]["findings"]["maxItems"],
-                              allow_no_relevant=False, date_sources=by_label)
-        if {by_label[label]["document_id"] for label in cited_labels(answer)} != {
-            n["document"] for n in notes
-        }:
-            raise DocumentQueryError("Synthesis omitted citations for a selected document. No completed result published.")
+        final_groups = (pack_records(notes, operation, question, final_stage)
+                        if segmented_final else [notes])
+        sections = []
+        for index, group in enumerate(final_groups, 1):
+            allowed = set().union(*(cited_labels(n["text"]) for n in group))
+            run.progress("final", index - 1, len(final_groups))
+            section = run.generate(
+                final_model, make_prompt(operation, question, final_stage, group),
+                allowed, MAX_ANSWER_CHARS, stage="final", batch=index, stats=stats,
+                max_findings=FINAL_SCHEMA["properties"]["findings"]["maxItems"],
+                allow_no_relevant=False, date_sources=by_label,
+            )
+            if {by_label[label]["document_id"] for label in cited_labels(section)} != {
+                n["document"] for n in group
+            }:
+                raise DocumentQueryError("Synthesis omitted citations for a selected document. No completed result published.")
+            sections.append(section)
+        answer = "\n\n".join(sections)
+        if segmented_final:
+            answer = "Summary generated in sections; related points may be repeated.\n\n" + answer
+        if len(answer) > MAX_ANSWER_CHARS:
+            raise DocumentQueryError("The completed summary exceeds the answer size limit. Narrow the request.")
     elif operation != "enumerate":
         answer = ""
     if operation != "enumerate":
@@ -743,7 +859,7 @@ def synthesize(
         "all_scoped_text_processed": True,
         "original_completeness_verified": False, "input_batches": len(batches),
         "model_requests": stats["requests"], "reduction_levels": levels,
-        "synthesis_strategy": "direct" if direct_summary else "hierarchical"
+        "synthesis_strategy": "direct" if direct_summary else "segmented" if segmented_final else "hierarchical"
         if operation != "enumerate" else "inventory",
         "model_reasoning_responses": stats.get("reasoning_responses", 0),
         "reused_checkpoints": run.reused,

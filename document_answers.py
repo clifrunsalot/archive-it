@@ -14,6 +14,7 @@ from ollama import ResponseError
 
 from app_logging import LOGGER, model_capture_settings
 from chatbot_tech_doc import ModelOutputError, clean_deepseek_output, logged_runnable
+from document_cancellation import await_cancellable, check_cancelled
 from document_library import DocumentQueryError
 from document_progress import model_name, report_progress
 
@@ -37,7 +38,7 @@ def invoke_with_deadline(
         bounded_model = model.model_copy(update={"bound": client})
         try:
             async with asyncio.timeout_at(deadline):
-                return await bounded_model.ainvoke(prompt)
+                return await await_cancellable(bounded_model.ainvoke(prompt))
         finally:
             await client._async_client.close()
             client._client.close()
@@ -54,7 +55,7 @@ OUTPUT_SCHEMA = {
                 "citations": {"type": "array", "minItems": 1, "maxItems": 12,
                               "description": "Numeric source labels supporting this finding, e.g. [1, 2].",
                               "items": {"type": "integer"}},
-                "text": {"type": "string", "minLength": 1, "maxLength": 350,
+                "text": {"type": "string", "minLength": 1, "maxLength": 1200,
                          "pattern": r"^[^\[\]]+$",
                          "description": "Supported finding, without inline citation markers. Preserve source date notation."},
             },
@@ -169,15 +170,21 @@ def parse_findings(
     else:
         if not findings:
             raise SynthesisValidationError("missing_findings")
+        finding_schema = (FINAL_SCHEMA if max_findings > 3 else OUTPUT_SCHEMA)[
+            "properties"]["findings"]["items"]["properties"]
         rows = []
         for finding in findings:
             if not isinstance(finding, dict) or set(finding) != {"text", "citations"}:
                 raise SynthesisValidationError("invalid_schema")
             body, citations = finding["text"], finding["citations"]
-            if not isinstance(body, str) or not body.strip() or cited_labels(body):
+            if not isinstance(body, str) or not body.strip() or "[" in body or "]" in body:
                 raise SynthesisValidationError("invalid_finding_text")
+            if len(body) > finding_schema["text"]["maxLength"]:
+                raise SynthesisValidationError("finding_size_limit")
             if not isinstance(citations, list) or not citations:
                 raise SynthesisValidationError("missing_citations")
+            if len(citations) > finding_schema["citations"]["maxItems"]:
+                raise SynthesisValidationError("invalid_schema")
             if any(type(label) is not int or label not in allowed for label in citations):
                 raise SynthesisValidationError("citations_outside_batch")
             rows.append(body.strip() + " " + " ".join(
@@ -329,7 +336,11 @@ def generate(
 ) -> str:
     if len(prompt.to_string().encode("utf-8")) > max_prompt_bytes:
         raise DocumentQueryError(f"{operation} request exceeds prompt budget.")
-    for attempt in (1, 2):
+    attempt = 1
+    transport_retries = 0
+    deadline_fallback_used = False
+    while attempt <= 2:
+        check_cancelled()
         report_progress(f"{stage}: batch {batch}, request {stats['requests'] + 1}, "
                         f"attempt {attempt}/2; active model={model_name(model)}")
         if before_call is not None:
@@ -364,15 +375,18 @@ def generate(
                 f"{operation} model request stage={stage} batch={batch} attempt={attempt}",
                 request_model, log_prompts=log_prompts and not capture_in_deadline,
             ).invoke(prompt)
+            check_cancelled()
         except TimeoutError as error:
             if remaining_seconds is None:
                 LOGGER.warning("%s request deadline reached stage=%s batch=%s attempt=%d",
                                operation, stage, batch, attempt)
-                if attempt == 1 and truncation_fallback_model is not None:
+                if attempt == 1 and not deadline_fallback_used and truncation_fallback_model is not None:
                     model = truncation_fallback_model
+                    deadline_fallback_used = True
                     stats["fallback_used"] = 1
                     LOGGER.warning("%s recovery reason=deadline model=%s",
                                    operation, model_name(model))
+                    attempt += 1
                     continue
                 raise DocumentQueryError(
                     f"{operation} model request deadline reached after {stats['requests']} "
@@ -388,7 +402,8 @@ def generate(
             LOGGER.warning("%s service failure stage=%s batch=%s attempt=%d status=%d",
                            operation, stage, batch, attempt, error.status_code)
             # Ollama uses -1 for an error delivered inside a successful HTTP stream.
-            if attempt == 1 and error.status_code in (-1, 500, 502, 503, 504):
+            if transport_retries < 1 and error.status_code in (-1, 500, 502, 503, 504):
+                transport_retries += 1
                 continue
             raise
         try:
@@ -466,6 +481,13 @@ def generate(
                     correction += " " + feedback
             if str(error) == "missing_citations":
                 correction += " Keep supported findings; remove uncited findings, not all relevant evidence."
+            if str(error) == "finding_size_limit":
+                limit = (FINAL_SCHEMA if max_findings > 3 else OUTPUT_SCHEMA)[
+                    "properties"]["findings"]["items"]["properties"]["text"]["maxLength"]
+                correction += (
+                    f" Each finding text must be at most {limit} characters. "
+                    "Preserve supported details and their citations."
+                )
             if str(error) == "date_not_in_cited_sources":
                 correction += (
                     " Recheck dates AND citations. Use only supported dates in their original "
@@ -500,4 +522,5 @@ def generate(
             if len(prompt.to_string().encode()) > max_prompt_bytes:
                 raise DocumentQueryError(
                     f"{operation} corrective retry exceeds prompt budget. Narrow the request.") from error
+            attempt += 1
     raise AssertionError("Unreachable synthesis retry state")

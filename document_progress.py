@@ -1,12 +1,14 @@
 """Scoped terminal progress without document or model-response content."""
 
 import sys
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from threading import Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
 
 _active: ContextVar["OperationProgress | None"] = ContextVar("document_progress", default=None)
+progress_callback: ContextVar[Callable[[str], None] | None] = ContextVar("progress_callback", default=None)
 
 
 def model_name(model: object) -> str:
@@ -16,6 +18,9 @@ def model_name(model: object) -> str:
 
 
 def report_progress(stage: str) -> None:
+    callback = progress_callback.get()
+    if callback is not None:
+        callback(stage)
     progress = _active.get()
     if progress is not None:
         progress.update(stage)

@@ -3,6 +3,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from langchain_core.runnables import RunnableLambda
 
 import document_library as library
 import document_search as search
+from document_cancellation import RequestCancelled, request_cancellation
 from app_logging import LOGGER, configure_logging
 
 
@@ -504,6 +506,27 @@ def test_failed_embedding_rebuild_rolls_back_existing_search(indexed):
     assert engine.search("animals") == before
 
 
+def test_cancelled_index_rebuild_rolls_back_existing_search(indexed):
+    store, engine, ids = indexed
+    before = engine.search("animals")
+    event = threading.Event()
+    embedding = Mock(spec=Embeddings)
+
+    def embed(texts):
+        event.set()
+        return ConceptEmbeddings().embed_documents(texts)
+
+    embedding.embed_documents.side_effect = embed
+    rebuilding = search.DocumentSearch(store, embedding, "synthetic-v1")
+    token = request_cancellation.set(event)
+    try:
+        with pytest.raises(RequestCancelled):
+            rebuilding.index(ids, rebuild=True)
+    finally:
+        request_cancellation.reset(token)
+    assert engine.search("animals") == before
+
+
 def test_configuration_change_requires_explicit_rebuild(indexed):
     store, engine, ids = indexed
     changed = search.DocumentSearch(store, ConceptEmbeddings(), "different-model")
@@ -523,6 +546,8 @@ def test_damaged_index_requires_rebuild(indexed, table):
         connection.execute(f"DELETE FROM {table}")
     with pytest.raises(library.DocumentQueryError, match="incomplete"):
         engine.search("pets")
+    with pytest.raises(library.DocumentQueryError, match="incomplete"):
+        engine.index(ids)
     engine.index(rebuild=True)
     assert engine.search("animals")["passages"]
 
@@ -540,6 +565,42 @@ def test_cited_answer_contains_inspectable_source_version_and_location(indexed):
     assert "untrusted reference data" in evidence[0].content
     assert "Pets are permitted" in evidence[-1].content
     assert "Insurance policy" not in evidence[-1].content
+
+
+def test_prepared_candidates_are_answered_from_original_sources(indexed):
+    from document_synthesis import records_for
+
+    store, engine, ids = indexed
+    records = records_for(store.snapshots([ids[0]]))
+    generate = Mock(return_value=findings_message("Pets require written consent."))
+    result = engine.answer(
+        "Are pets allowed?", RunnableLambda(generate), [ids[0]],
+        prepared_sources=records,
+    )
+    assert result.coverage["prepared_notes_used"]
+    assert not result.coverage["exhaustive"]
+    assert result.evidence[0]["text"] == records[0]["text"]
+    assert result.evidence[0]["version_id"] == records[0]["version_id"]
+    assert "Pets are permitted" in generate.call_args.args[0].to_messages()[-1].content
+
+
+def test_prepared_answer_keeps_partial_extraction_status(indexed):
+    from document_synthesis import records_for
+
+    store, engine, ids = indexed
+    with store.connect() as connection:
+        version = store.snapshots(ids[:1])[0].version_id
+        extraction = json.loads(connection.execute(
+            "SELECT extraction FROM versions WHERE id=?", (version,),
+        ).fetchone()[0])
+        extraction["status"] = "partial"
+        extraction["issues"] = ["ocr_text_requires_review"]
+        connection.execute("UPDATE versions SET extraction=? WHERE id=?", (json.dumps(extraction), version))
+    records = records_for(store.snapshots(ids[:1]))
+    model = RunnableLambda(Mock(return_value=findings_message("Pets require written consent.")))
+    result = engine.answer("Are pets allowed?", model, ids[:1], prepared_sources=records)
+    assert result.coverage["documents"][0]["quality"]["status"] == "partial"
+    assert result.coverage["documents"][0]["quality"]["issues"] == ["ocr_text_requires_review"]
 
 
 def test_focused_prompt_keeps_complete_answers_within_a_compact_instruction_budget():

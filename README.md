@@ -114,19 +114,82 @@ See [Ollama's FAQ](https://docs.ollama.com/faq).
 ### 3. Import and explore a document
 
 ```bash
-.venv/bin/python document_library.py ingest /path/to/document.pdf
-.venv/bin/python document_library.py list
-.venv/bin/python document_library.py workspace
 .venv/bin/python document_library.py web
 ```
 
-In the workspace, select a document and choose **index** before using **search**
-or focused **ask** questions. Importing and extracting documents does not require
+In the browser on macOS, choose **Library → Import**, then **Browse folders**,
+select a folder, choose **Save folder**, and then **Refresh folders** to import its immediate
+files. Subfolders are not scanned. Removing a saved folder does not delete files
+or catalogue documents. To import an individual file, enter its absolute path
+and choose **Import file**; import it again to refresh it, or save its parent
+folder for bulk refresh. Importing and extracting documents does not require
 Ollama; indexing and model-assisted queries do.
 
-For a browser interface, `web` prints a local URL. Open it to select documents,
-index them, and ask successive questions or choose search, summarize, and compare.
+The sidebar separates **Library** (documents, import, and processing) from
+**Ask** (questions and search, summaries and comparisons, and visual review).
+Choose documents under **Library → Documents**; the selection is shared across
+workspaces. Use **Library → Processing** to index or prepare documents.
+The latest result, request progress, and cancellation remain available when you
+switch sections.
 The server listens only on `127.0.0.1`; stop it with Ctrl+C.
+For experimental note-assisted focused questions, first **Index selected
+documents**, then choose **Prepare notes** with the intended answer model.
+Preparation can take substantial time and supports up to four documents.
+Choose **Ask → Ask & search**, select **Ask a question**, and check **Use
+prepared notes** under **Advanced options**. Notes help select
+original passages; they are not verified facts, can miss relevant material, and
+do not make an answer exhaustive. Summaries, comparisons, exhaustive lists,
+calculations, advice, and the medical model do not use this option. Reprepare
+after a document, model, or embedding model changes. Existing summaries are
+unchanged. A small synthetic Qwen test is not evidence of speed or accuracy on
+your documents; DeepSeek preparation timed out in a preliminary test.
+To process the whole document list, choose an answer model and click **Index
+and prepare all documents**. The app first refreshes saved folders, then
+processes the updated catalogue. Use **Index and prepare selected documents**
+to retry a selection; it refreshes selected sources in saved folders first.
+Set the preparation budget per document if needed.
+Current indexes and notes for that model are reused; missing or changed stages
+are processed. Documents without an extracted version are reported as
+unavailable, and a failure on one document does not stop the others. Review the
+per-document results and rerun to retry failures. Cancellation stops at a safe
+point; already completed work remains available.
+The status list shows saved versions and whether an index or notes for the
+selected model exist; processing validates their compatibility. A failed
+refresh or missing source is reported, and the previous version is not
+processed in that batch. Files are not monitored between refreshes.
+Use **Cancel request** to stop a running browser request at a safe point.
+Some synchronous steps must finish first. If the connection is interrupted,
+the same browser tab can reconnect to the running request and cancel it, even
+after a reload. If the disconnected request finishes, its response cannot be
+retrieved; rerun the identical request to reuse any validated checkpoints.
+**Reset fields** restores the form
+defaults without cancelling work or clearing the conversation.
+For explicit summaries and comparisons, set the synthesis time budget (30 to
+7,200 seconds) under **Advanced options**; the page shows processing progress. Rerunning the same request
+can reuse validated checkpoints and gets a fresh budget. Select **Start from
+scratch** to bypass checkpoint reads and writes for a timing run; existing
+checkpoints remain intact.
+
+For image-based answers, install at least one local model (`ollama pull gemma3:4b`,
+`ollama pull qwen3.5:4b`, or `ollama pull qwen3-vl:8b-instruct`), then run:
+
+```bash
+.venv/bin/python document_library.py qualify-vision
+```
+
+Qualification tries installed models in that order and selects the first that
+answers at least 7 of 10 synthetic invoice amount questions exactly. If none
+passes, visual review is unavailable. Re-run qualification if the selected
+model changes. This narrow benchmark does not establish accuracy on your
+documents or on requests to list all charges.
+
+Choose **Visual review** in the browser. Select one PDF or single-frame image;
+the editable page field defaults to the full page range, such as `1-53`. You
+can enter smaller ranges or individual pages, such as `1-5, 8`. Reviewing many
+pages may take a long time. The model reviews the stored original page images,
+not OCR text. Compare its unverified interpretation with the displayed pages;
+values may still be wrong. Visual review does not index documents or modify
+their extracted text.
 
 For direct commands, replace `DOCUMENT_ID` with an ID returned by `ingest` or
 `list`:

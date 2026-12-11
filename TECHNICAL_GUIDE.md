@@ -398,19 +398,129 @@ cited source-excerpt behavior described below.
 ```
 
 The browser UI uses the same local catalogue, retrieval, planning, and synthesis
-services. Select documents from the multi-select list; the action, answer model,
-and output format are dropdowns, while each query remains free text. Each new
-request clears the previous displayed response; the question session remains open.
+services. The sidebar separates Library (Documents, Import, Processing) from
+Ask (Ask & search, Summarize & compare, Visual review). Select documents using
+the checkboxes in Documents; that selection is shared across workspaces. The
+action, answer model, and output format are dropdowns, while each query remains
+free text. Advanced settings appear under **Advanced options**. Dropdown
+choices have tooltips, and the selected action, answer model, and format also
+show their descriptions below the controls. Each new request clears the previous
+displayed response; the question session remains open. The latest result and
+the progress and cancellation controls remain visible across sections.
+
+Experimental **Prepare notes** extracts quote-backed candidate facts from up to
+four selected documents using the selected local model. The action has a time
+budget and can reuse validated preparation checkpoints. Notes and embeddings are
+published only after all batches complete and the current document version is
+rechecked. The stored profile includes generation and embedding model digests.
+Changing the document, model settings, or installed model invalidates reuse.
+Index documents separately first. For **Ask a question**, the opt-in **Use
+prepared notes** selects candidate original passages alongside the normal hybrid
+search; the existing focused-answer validation and extraction warnings still
+apply. The answer is non-exhaustive: exact quotes establish provenance, not
+semantic correctness or complete coverage. This option rejects unsupported
+intents and the medical model and does not replace thorough synthesis.
+
+On macOS, **Browse folders** opens a native folder chooser and fills the folder
+path; choose **Save folder** to add it. macOS may request Automation permission.
+The browser can also import an absolute local file path or save absolute local folder
+paths and refresh their immediate files using the same ingestion and versioning
+logic as the command line. Individually imported files must be imported again
+to refresh them unless their parent folder is saved.
+Subfolders are not scanned, and removing a folder does not delete its files or
+catalogue entries. The status list shows saved current-version indexes and
+notes for the selected model; the actual processing operation checks whether
+they are compatible and valid. It does not detect file changes between refreshes.
+
+The browser's **Index and prepare all documents** button first refreshes saved
+folders, then operates on the whole catalogue, regardless of selection. A
+missing file, inaccessible folder, or failed extraction is reported and the
+affected prior version is not processed in that run. **Index and prepare
+selected documents** refreshes selected sources in saved folders and retries
+only that selection. Each action processes current extracted versions
+separately, reusing valid indexes and notes for the selected answer model and
+running only missing stages. Its 30–7,200 second preparation budget applies per
+document; indexing is separate. Unavailable documents and per-document failures
+are reported, and failures do not stop the rest. A rerun reuses completed work.
+Cancellation stops the batch at the next safe point without discarding previously
+published indexes or notes. The medical model is not supported.
+
+To run the synthetic held-out check against an installed model:
+
+```bash
+PREPARED_NOTES_LIVE_MODEL=qwen3.5:4b .venv/bin/python -m pytest -q -s \
+  tests/test_document_prepared.py::test_live_prepared_notes_held_out_cases
+```
+
+Failures count against its 70% threshold. It reports preparation time, per-query
+latency and citation checks for both note-assisted and baseline focused answers.
+Its short synthetic documents do not establish accuracy or a speedup for longer
+or partially extracted documents. In an initial run Qwen passed 11 of 13 cases
+on both paths with similar query times; DeepSeek timed out during a separate
+90-second preparation pilot. Neither outcome qualifies other model versions.
 HTTP connections are handled independently and closed after each response, so
 idle browser connections and long model queries do not block page loading in
 another browser. Idle connections time out after 30 seconds. Queries remain
 serialized to protect the shared session; an overlapping query receives HTTP
 409 with a message to retry after the active query finishes. Client disconnects
 are logged without a server traceback and do not cancel an already running model request.
+The browser retains the request identifier in session storage, so the same tab
+can reconnect to progress and cancel the request after a disconnect or reload.
+If the request finishes while disconnected, its response is unavailable; a
+rerun of an identical synthesis can reuse validated checkpoints.
+Explicit summaries and comparisons expose a 30–7,200 second per-invocation
+budget (default 600). The browser displays the current synthesis stage, batch,
+model-call count and reused checkpoints while work runs. A rerun with the same
+request and model can reuse completed checkpoints with a fresh budget.
+**Cancel request** explicitly signals the active browser request. Visual and
+bounded asynchronous model calls are interrupted; synchronous calls finish
+before cancellation takes effect. The query remains busy until it stops, no
+cancelled answer is published, and its conversation session is discarded.
+Closing a model connection does not guarantee Ollama has stopped server-side
+generation. Indexing already committed before cancellation remains committed.
+**Reset fields** restores the form defaults but preserves the previous result
+and conversation; it is unavailable while a request is running.
 Response text and coverage details wrap within the result area, including long
 source paths. Index documents before searching or asking. The web server binds only to
 `127.0.0.1`, rejects cross-origin requests, and provides no upload or remote
 access endpoint.
+
+### Visual review
+
+Install one or more local models with `ollama pull gemma3:4b`,
+`ollama pull qwen3.5:4b`, or `ollama pull qwen3-vl:8b-instruct`, and run
+`.venv/bin/python document_library.py qualify-vision`. The command evaluates
+installed candidates in that order and selects the first scoring at least
+7/10; otherwise it exits unsuccessfully and visual review remains unavailable.
+Each point requires the exact amount alone, with two decimal places, for a
+labeled line-total question on one of two synthetic invoices. Invalid model
+answers count as incorrect. The selection is stored in the catalogue with the
+model digest and benchmark version; re-run qualification if the model changes.
+This limited benchmark does not measure overall document accuracy or validate
+the answer to a broad request such as listing all charges.
+
+Choose **Visual review**, one document, a question and distinct pages (images
+use page 1). The editable page field defaults to the full range, such as `1-53`;
+enter individual pages and ranges separated by commas to narrow it. The browser
+shows the total page count, obtained from the stored original rather than the
+current source path. Up to 1,000 pages can be selected. Reviewing many pages may
+take a long time, and answers are produced separately for each page rather than
+synthesized across pages. The browser previews the rendered pages sent to local
+Ollama; for larger reviews it loads previews on demand from the stored version.
+The application reads and verifies the selected catalogue version's original
+bytes; it does not depend on the source file still existing or on OCR retrieval.
+PDF and single-frame image formats are supported, subject to pixel and 8 MiB
+per rendered page limits. Pages are rendered and reviewed individually, with a
+180-second model deadline per page. A failed page fails the review without
+publishing partial answers. Missing models, invalid pages, unreadable sources,
+timeouts and incomplete model responses fail explicitly.
+
+Page references identify images, not verified quotations. Vision answers and
+transcribed values are model interpretations and may be incorrect; inspect the
+displayed pages. Only selected pages are reviewed and no complete-document or
+semantic verification is claimed. Visual review does not change the stored
+extraction or index and does not record prompts or responses in application
+logs.
 
 | Request | Handling |
 | --- | --- |
@@ -575,11 +685,29 @@ To resume:
 1. Rerun the identical request with the same model configuration.
 2. Completed calls reuse validated checkpoints.
 3. The new invocation gets a fresh budget.
-4. Use `--no-resume` after replacing model contents behind the same tag.
+4. Use `--no-resume`, or select **Start from scratch** for an explicit browser
+   summary or comparison, after replacing model contents behind the same tag.
+   This bypasses checkpoint reads and writes without deleting existing data.
 
 Checkpoint rules:
 
 - Failed and cancelled calls are never cached.
+- Eligible input and reduction JSON, schema, and size failures are split into
+  smaller batches. Reduction can also split a single note at finding boundaries.
+  Split decisions and validated child checkpoints are reused on resume; a
+  finding that cannot validate fails rather than weakening citation checks.
+- Legacy checkpoints that do not meet current finding-size or citation limits
+  are regenerated instead of reused.
+- Note findings have a 1,200-character hard limit and a 350-character prompt
+  target; the complete rendered note remains limited to 1,800 characters.
+- If summary reduction reproduces the same notes and the final prompt still
+  requires multiple batches, the notes are summarized in separate sections.
+  Every section must validate, and the combined answer must fit the answer
+  limit; otherwise the request fails without publishing a partial answer.
+  Comparisons fail explicitly rather than producing separate comparisons that
+  may omit cross-document relationships.
+- Transient service errors have a separate, bounded retry from schema
+  corrections; all calls still count against the time and call budgets.
 - Reuse requires matching requests, versions, hashes, ingestion status, prompts,
   schemas, allowed citations, and model configuration/endpoint.
 - Non-Ollama runnables do not persist checkpoints: they lack reliable identity.
@@ -605,7 +733,7 @@ Checkpoint rules:
 - Invalid output gets one corrective retry using fixed diagnostics, not echoed
   rejected text. Finding-count and missing-citation violations include numeric
   diagnostics and instructions to consolidate supported findings without inventing citations.
-- After a second schema or missing-citation failure in summary/comparison input
+- After a second JSON, schema, or missing-citation failure in summary/comparison input
   notes, multi-passage batches split in half and each half is validated separately.
   Truncated multi-passage input batches split immediately instead of spending a
   second request on the same input with an increased token allowance.
@@ -1694,7 +1822,7 @@ reasons, and numeric token/duration metadata when supplied by Ollama.
 #### Per-query prompt capture
 
 The browser UI has an unchecked-by-default **Log model request and response JSON for this query**
-option for ask, summarize, and compare. When selected, the application log
+option for ask, summarize, compare, and note preparation. When selected, the application log
 records the original Ollama HTTP request JSON and assembled response JSON during that query,
 including planning, answer/synthesis batches, and corrective retries. Records use INFO level,
 so they are captured with either supported logging level. Search and index do
@@ -1720,7 +1848,8 @@ payload is reconstructed from the stream: `message.content` and
 `message.thinking` contain concatenated deltas, tool-call lists are appended,
 and other fields retain their latest values, including final completion/token
 metadata. `capture_format=assembled` distinguishes this reconstructed object
-from original wire JSON. Requests remain exact HTTP payloads. Model streaming
+from original wire JSON. Image data is redacted from captured requests; other
+fields represent the HTTP payload. Model streaming
 is unchanged. The `request_id` connects the request and assembled response.
 Neither event is the application's rendered answer.
 With `format=text`, JSON objects are displayed below `json=` with two-space indentation.
@@ -1735,6 +1864,7 @@ models instead produce explicitly labeled `application_prompt` and
 Never recorded, even with prompt capture enabled:
 
 - Embeddings or exception messages.
+- Images or base64 image data in model request captures.
 - Source lines or local variables from stack traces.
 
 DEBUG stack records include code paths, functions, and line numbers. Third-party

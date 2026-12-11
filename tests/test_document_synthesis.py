@@ -922,7 +922,8 @@ def test_long_unicode_input_processed_once_and_end_included(documents, tmp_path)
     def verbose_notes(prompt):
         response = responding(prompt)
         data = json.loads(response.text)
-        data["findings"][0]["text"] = "Relevant terms and unresolved exceptions. " * 15
+        data["findings"][0]["text"] = "Relevant terms and unresolved exceptions. " * 7
+        data["findings"].append(dict(data["findings"][0]))
         return AIMessage(content=json.dumps(data))
     model = Mock(side_effect=verbose_notes)
     result = synthesis.synthesize(library, RunnableLambda(model), "summarize", "Summarize", [identifier])
@@ -999,6 +1000,62 @@ def test_nonshrinking_notes_fail_instead_of_dropping_input(documents, monkeypatc
     monkeypatch.setattr(synthesis, "pack", separate_notes)
     with pytest.raises(DocumentQueryError, match="without losing coverage"):
         synthesis.synthesize(library, RunnableLambda(responding), "compare", "Compare", ids)
+
+
+@pytest.mark.parametrize("final_failure", [None, "invalid", "oversized"])
+def test_split_reduction_fixed_point_summarizes_all_notes_in_sections(
+        documents, monkeypatch, final_failure):
+    library, ids = documents
+    original = synthesis.records_for(library.snapshots(ids[:1]))[0]
+    records = [{**original, "label": number, "text": "source " + "x" * 1600}
+               for number in range(1, 5)]
+    monkeypatch.setattr(synthesis, "records_for", lambda _: records)
+
+    def pack(items, operation, question, stage, *, medical=False):
+        size = 1 if stage.startswith("Read every") else 2
+        return [items[index:index + size] for index in range(0, len(items), size)]
+
+    monkeypatch.setattr(synthesis, "pack", pack)
+    reduction_calls = []
+    final_groups = []
+
+    def generate(run, model, prompt, allowed, max_chars, *, stage, stats, **kwargs):
+        supplied = json.loads(prompt.to_messages()[-1].text.split("(JSON):\n", 1)[1])
+        stats["last_no_relevant"] = 0
+        if stage == "input":
+            label = supplied[0]["label"]
+            return f"Note {label} [{label}]"
+        if stage == "final":
+            final_groups.append(supplied)
+            if final_failure == "invalid" and len(final_groups) == 2:
+                raise synthesis.SynthesisRetryError("invalid final section")
+            if final_failure == "oversized":
+                return "x" * synthesis.MAX_ANSWER_CHARS + " [1]"
+            return "\n".join(finding["text"] + " " + " ".join(
+                f"[{label}]" for label in finding["citations"])
+                for note in supplied for finding in note["findings"])
+        reduction_calls.append(stage)
+        if len(supplied) > 1:
+            try:
+                raise SynthesisValidationError("invalid_schema")
+            except SynthesisValidationError as error:
+                raise synthesis.SynthesisRetryError("invalid response") from error
+        finding = supplied[0]["findings"][0]
+        return finding["text"] + " " + " ".join(f"[{label}]" for label in finding["citations"])
+
+    monkeypatch.setattr(synthesis.SynthesisRun, "generate", generate)
+    if final_failure:
+        expected = "invalid final section" if final_failure == "invalid" else "exceeds the answer size limit"
+        with pytest.raises(DocumentQueryError, match=expected):
+            synthesis.synthesize(library, RunnableLambda(responding), "summarize", "Terms", ids[:1])
+        assert len(final_groups) == 2
+        return
+    result = synthesis.synthesize(library, RunnableLambda(responding), "summarize", "Terms", ids[:1])
+    assert reduction_calls == ["reduce_1"] * 6
+    assert len(final_groups) == 2
+    assert all(f"Note {label} [{label}]" in result.answer for label in range(1, 5))
+    assert result.coverage["synthesis_strategy"] == "segmented"
+    assert result.answer.startswith("Summary generated in sections")
 
 
 def test_oversized_prompt_fails_before_generation(documents, monkeypatch):
@@ -1199,6 +1256,39 @@ def test_invalid_checkpoint_is_explicit(documents):
                      stage="input", batch=1, stats={"requests": 0})
 
 
+def test_legacy_oversized_checkpoint_is_regenerated(documents):
+    library, _ = documents
+    run = synthesis.SynthesisRun(library, "profile", 600, 80)
+    prompt = synthesis.prompt_for("summarize", "Terms", "input", [{"label": 1, "text": "Terms"}])
+    model = Mock(return_value=findings_message("Terms", [1]))
+    run.generate(RunnableLambda(model), prompt, {1}, 1800,
+                 stage="input", batch=1, stats={"requests": 0})
+    with library.connect() as connection:
+        connection.execute("UPDATE synthesis_checkpoints SET text=?", ("x" * 1201 + " [1]",))
+    stats = {"requests": 0}
+    assert run.generate(RunnableLambda(model), prompt, {1}, 1800,
+                        stage="input", batch=1, stats=stats) == "Terms [1]"
+    assert stats["requests"] == 1 and run.reused == 0
+
+
+def test_legacy_checkpoint_reused_after_finding_limit_increase(documents, monkeypatch):
+    library, _ = documents
+    run = synthesis.SynthesisRun(library, "profile", 600, 80)
+    prompt = synthesis.prompt_for("summarize", "Terms", "input", [{"label": 1, "text": "Terms"}])
+    model = Mock(return_value=findings_message("Terms", [1]))
+    text_schema = synthesis.OUTPUT_SCHEMA["properties"]["findings"]["items"]["properties"]["text"]
+    monkeypatch.setitem(text_schema, "maxLength", 350)
+    run.generate(RunnableLambda(model), prompt, {1}, 1800,
+                 stage="input", batch=1, stats={"requests": 0})
+    with library.connect() as connection:
+        connection.execute("UPDATE synthesis_checkpoints SET text=?", ("x" * 500 + " [1]",))
+    monkeypatch.setitem(text_schema, "maxLength", 1200)
+    stats = {"requests": 0}
+    assert run.generate(RunnableLambda(model), prompt, {1}, 1800,
+                        stage="input", batch=1, stats=stats) == "x" * 500 + " [1]"
+    assert stats["requests"] == 0 and run.reused == 1
+
+
 def test_real_client_direct_resume_and_version_change(
     documents, tmp_path, monkeypatch, sync_ollama_transport,
 ):
@@ -1287,7 +1377,12 @@ def test_no_resume_bypasses_persistent_checkpoints(documents, monkeypatch, sync_
     }]))
     monkeypatch.setattr(model._client, "chat", chat)
     synthesis.synthesize(library, model, "summarize", "Terms", ids[:1])
+    with library.connect() as connection:
+        before = connection.execute("SELECT COUNT(*) FROM synthesis_checkpoints").fetchone()[0]
     second = synthesis.synthesize(library, model, "summarize", "Terms", ids[:1], resume=False)
+    with library.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM synthesis_checkpoints").fetchone()[0] == before
+    assert before > 0
     assert second.coverage["model_requests"] == 1
     assert second.coverage["reused_checkpoints"] == 0
     assert chat.call_count == 2
@@ -1363,7 +1458,7 @@ def test_schema_retry_reports_count_and_null_citations(documents):
 
 
 @pytest.mark.parametrize("single_fails", [False, True])
-@pytest.mark.parametrize("failure", ["missing_citations", "truncated_output"])
+@pytest.mark.parametrize("failure", ["missing_citations", "truncated_output", "invalid_json"])
 def test_notes_split_after_schema_retry_and_fail_closed(
     documents, monkeypatch, caplog, single_fails, failure,
 ):
@@ -1382,6 +1477,8 @@ def test_notes_split_after_schema_retry_and_fail_closed(
         if "label" in supplied[0] and (len(supplied) > 1 or single_fails):
             if failure == "truncated_output":
                 return AIMessage(content="", response_metadata={"done_reason": "length"})
+            if failure == "invalid_json":
+                return AIMessage(content="{invalid")
             return AIMessage(content=json.dumps({
                 "status": "findings",
                 "findings": [{"text": "Unsupported", "citations": None}],
@@ -1464,6 +1561,52 @@ def test_synthesis_deadline_cancels_active_or_stalled_http_stream(
         assert connection.execute("SELECT count(*) FROM synthesis_checkpoints").fetchone()[0] == 0
 
 
+def test_synthesis_cancellation_closes_inflight_model_stream(monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+    import document_answers
+    from chatbot_tech_doc import get_llm
+    from document_cancellation import RequestCancelled, request_cancellation
+
+    event = threading.Event()
+    closed = []
+    clients = []
+    timer = threading.Timer(0.1, event.set)
+
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(10)
+            yield b""
+
+        async def aclose(self):
+            closed.append(True)
+
+    def handle(request):
+        timer.start()
+        return httpx.Response(200, stream=SlowStream())
+
+    def client_factory(kwargs):
+        client = ChatOllama(**kwargs)
+        client._async_client._client = httpx.AsyncClient(
+            base_url="http://localhost:11434", transport=httpx.MockTransport(handle),
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(document_answers.ChatOllama, "model_validate", client_factory)
+    model = get_llm("deepseek-r1:8b").bind(format=synthesis.OUTPUT_SCHEMA)
+    prompt = synthesis.prompt_for("summarize", "Rent?", "input", [{"label": 7, "text": "Rent monthly."}])
+    token = request_cancellation.set(event)
+    try:
+        with pytest.raises(RequestCancelled):
+            document_answers.invoke_with_deadline(model, prompt, 10)
+    finally:
+        request_cancellation.reset(token)
+        timer.cancel()
+    assert closed and clients[0]._async_client._client.is_closed
+
+
 def test_synthesis_http_payload_preserves_schema_and_roles(
     documents, monkeypatch, sync_ollama_transport,
 ):
@@ -1515,6 +1658,153 @@ def test_transient_server_error_uses_same_bounded_retry(documents, status):
         return responding(prompt)
     result = synthesis.synthesize(library, RunnableLambda(respond), "summarize", "Summarize", ids[:1])
     assert result.coverage["model_requests"] == 2
+
+
+def test_service_error_does_not_consume_validation_retry(documents):
+    from ollama import ResponseError
+    library, ids = documents
+    prompts = []
+
+    def respond(prompt):
+        prompts.append(prompt.to_string())
+        if len(prompts) == 1:
+            raise ResponseError("unavailable", status_code=500)
+        if len(prompts) == 2:
+            return AIMessage(content=json.dumps({
+                "status": "findings", "findings": [{"text": "Uncited", "citations": None}],
+            }))
+        return responding(prompt)
+
+    result = synthesis.synthesize(library, RunnableLambda(respond), "summarize", "Summarize", ids[:1])
+    assert result.coverage["model_requests"] == 3
+    assert "Corrective retry" in prompts[2]
+    assert "[1]" in result.answer
+
+
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_repeated_service_errors_are_bounded(documents, invalid_first):
+    from ollama import ResponseError
+    library, ids = documents
+    calls = 0
+
+    def respond(prompt):
+        nonlocal calls
+        calls += 1
+        if invalid_first and calls == 1:
+            return AIMessage(content=json.dumps({
+                "status": "findings", "findings": [{"text": "Uncited", "citations": None}],
+            }))
+        raise ResponseError("unavailable", status_code=500)
+
+    with pytest.raises(ResponseError):
+        synthesis.synthesize(library, RunnableLambda(respond), "summarize", "Summarize", ids[:1])
+    assert calls == 2 + int(invalid_first)
+
+
+@pytest.mark.parametrize("failure", ["invalid_schema", "invalid_json", "output_size_limit", "finding_size_limit"])
+def test_reduction_split_reuses_child_checkpoints_on_resume(documents, monkeypatch, failure):
+    from chatbot_tech_doc import get_llm
+    library, ids = documents
+    original = synthesis.records_for(library.snapshots(ids[:1]))[0]
+    records = [{**original, "label": number, "text": f"Source {number} " + "x" * 800}
+               for number in range(1, 9)]
+    monkeypatch.setattr(synthesis, "records_for", lambda _: records)
+
+    def pack(items, operation, question, stage, *, medical=False):
+        size = 1 if stage.startswith("Read every") else 4 if stage.startswith("Combine") else 3
+        return [items[index:index + size] for index in range(0, len(items), size)]
+
+    monkeypatch.setattr(synthesis, "pack", pack)
+    reduction_calls = []
+
+    def invoke(model, prompt, seconds, **kwargs):
+        human = prompt.to_messages()[-1].text
+        supplied = json.loads(human.split("(JSON):\n", 1)[1])
+        if "Stage: Combine" in human:
+            labels = sorted({label for record in supplied
+                             for finding in record["findings"] for label in finding["citations"]})
+            reduction_calls.append(labels)
+            if labels == [1, 2, 3, 4]:
+                if failure == "invalid_json":
+                    return AIMessage(content="{invalid")
+                if failure == "output_size_limit":
+                    return AIMessage(content=json.dumps({
+                        "status": "findings", "findings": [
+                            {"text": "x" * 950, "citations": [1]},
+                            {"text": "y" * 950, "citations": [2]},
+                        ],
+                    }))
+                if failure == "finding_size_limit":
+                    return AIMessage(content=json.dumps({
+                        "status": "findings", "findings": [{"text": "x" * 1201, "citations": [1]}],
+                    }))
+                return AIMessage(content=json.dumps({
+                    "status": "findings", "findings": [{"text": "Invalid", "citations": None}],
+                }))
+        return responding(prompt)
+
+    monkeypatch.setattr("document_answers.invoke_with_deadline", invoke)
+    model = get_llm("qwen3.5:4b")
+    first = synthesis.synthesize(library, model, "summarize", "Summarize terms", ids[:1])
+    assert all(f"[{number}]" in first.answer for number in range(1, 9))
+    assert reduction_calls.count([1, 2, 3, 4]) == 2
+    reduction_calls.clear()
+    resumed = synthesis.synthesize(library, model, "summarize", "Summarize terms", ids[:1])
+    assert resumed.answer == first.answer
+    assert resumed.coverage["model_requests"] == 0
+    assert not reduction_calls
+
+
+@pytest.mark.parametrize(("finding", "reason"), [
+    ({"text": "x" * 1201, "citations": [1]}, "finding_size_limit"),
+    ({"text": "Supported", "citations": [1] * 13}, "invalid_schema"),
+    ({"text": "Unexpected [marker]", "citations": [1]}, "invalid_finding_text"),
+])
+def test_findings_enforce_output_schema_limits(finding, reason):
+    with pytest.raises(SynthesisValidationError, match=reason):
+        parse_findings(json.dumps({"status": "findings", "findings": [finding]}), {1}, 1800)
+
+
+@pytest.mark.parametrize("irreducible", [False, True])
+def test_reduction_splits_single_note_without_losing_findings(documents, monkeypatch, irreducible):
+    library, ids = documents
+    original = synthesis.records_for(library.snapshots(ids[:1]))[0]
+    records = [{**original, "label": number, "text": f"Source {number} " + "x" * 1600}
+               for number in range(1, 6)]
+    monkeypatch.setattr(synthesis, "records_for", lambda _: records)
+
+    def pack(items, operation, question, stage, *, medical=False):
+        size = 1 if stage.startswith("Read every") else 2 if stage.startswith("Combine") else 3
+        return [items[index:index + size] for index in range(0, len(items), size)]
+
+    monkeypatch.setattr(synthesis, "pack", pack)
+    fragments = []
+
+    def respond(prompt):
+        human = prompt.to_messages()[-1].text
+        supplied = json.loads(human.split("(JSON):\n", 1)[1])
+        if "Stage: Read every" in human and supplied[0]["label"] == 5:
+            findings = [{"text": "First detail", "citations": [5]}]
+            if not irreducible:
+                findings.append({"text": "Second detail", "citations": [5]})
+            return AIMessage(content=json.dumps({"status": "findings", "findings": findings}))
+        if "Stage: Combine" in human and len(supplied) == 1:
+            findings = supplied[0]["findings"]
+            if (len(findings) == (1 if irreducible else 2)
+                    and all(f["citations"] == [5] for f in findings)):
+                return AIMessage(content=json.dumps({"status": "findings", "findings": [
+                    {"text": "x" * 1201, "citations": [5]},
+                ]}))
+            fragments.extend(f["text"] for f in findings if f["citations"] == [5])
+        return responding(prompt)
+
+    if irreducible:
+        with pytest.raises(DocumentQueryError, match="finding_size_limit after one corrective retry"):
+            synthesis.synthesize(library, RunnableLambda(respond), "summarize", "Terms", ids[:1])
+    else:
+        result = synthesis.synthesize(library, RunnableLambda(respond), "summarize", "Terms", ids[:1])
+        assert "First detail" in fragments and "Second detail" in fragments
+        assert "[5]" in result.answer
 
 
 def test_nontransient_service_error_is_not_retried(documents):
