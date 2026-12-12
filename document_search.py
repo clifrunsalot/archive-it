@@ -354,16 +354,20 @@ def validate_question(question: str, limit: int) -> str:
     return question.strip()
 
 
+def index_profile(model: str) -> str:
+    return json.dumps({
+        "schema": INDEX_SCHEMA, "model": model, "chunk_chars": CHUNK_CHARS,
+        "overlap": CHUNK_OVERLAP, "prefix_bytes": PREFIX_BYTES, "metric": "cosine",
+    }, sort_keys=True)
+
+
 class DocumentSearch:
     """Small-library cosine scan plus SQLite FTS5; both indexes commit together."""
 
     def __init__(self, library: DocumentLibrary, embedding: Embeddings, model: str) -> None:
         self.library = library
         self.embedding = embedding
-        self.profile = json.dumps({
-            "schema": INDEX_SCHEMA, "model": model, "chunk_chars": CHUNK_CHARS,
-            "overlap": CHUNK_OVERLAP, "prefix_bytes": PREFIX_BYTES, "metric": "cosine",
-        }, sort_keys=True)
+        self.profile = index_profile(model)
         with closing(library.connect()) as connection, connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS search_settings (

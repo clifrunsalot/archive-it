@@ -76,6 +76,19 @@ def test_prepared_notes_are_opt_in_and_keep_focused_answer_path(session, monkeyp
     lookup.assert_called_once()
 
 
+def test_prepared_notes_can_use_a_different_model_from_the_answer(session, monkeypatch):
+    from document_synthesis import records_for
+
+    service, _, answer, identifier = session
+    preparation = RunnableLambda(lambda _: AIMessage(content="unused"))
+    service.prepared_note_model = preparation
+    lookup = Mock(return_value=records_for(service.search.library.snapshots([identifier])))
+    monkeypatch.setattr("document_prepared.prepared_sources", lookup)
+    assert "$1200" in service.execute("What is the monthly rent?", use_prepared_notes=True)
+    assert lookup.call_args.args[2] is preparation
+    answer.assert_called_once()
+
+
 @pytest.mark.parametrize("intent", ["summarize", "compare", "enumerate", "aggregate", "advice"])
 def test_prepared_notes_cannot_bypass_query_capability_gates(session, intent):
     service, planner, answer, _ = session

@@ -117,46 +117,87 @@ See [Ollama's FAQ](https://docs.ollama.com/faq).
 .venv/bin/python document_library.py web
 ```
 
-In the browser on macOS, choose **Library → Import**, then **Browse folders**,
-select a folder, choose **Save folder**, and then **Refresh folders** to import its immediate
-files. Subfolders are not scanned. Removing a saved folder does not delete files
-or catalogue documents. To import an individual file, enter its absolute path
-and choose **Import file**; import it again to refresh it, or save its parent
-folder for bulk refresh. Importing and extracting documents does not require
-Ollama; indexing and model-assisted queries do.
+Start at **Overview** and follow **Add → Prepare → Ask & verify**.
+These are shortcuts, not compulsory steps. Choose **Add documents**, then
+**Choose files** or **Choose a folder** on macOS. Choosing a folder saves it and
+discovers its immediate files automatically; subfolders are not scanned.
+Original files stay in place. Removing a saved folder does not delete files or
+catalogue documents. Manual absolute paths and folder management remain under
+**Advanced**. Browser addition/discovery only registers files; it does not parse
+them. Choose **Prepare entire library** before
+asking questions. Processing performs extraction/OCR, indexing, cached page-image
+rendering, and optional note preparation. Large collections may take hours.
 
-The sidebar separates **Library** (documents, import, and processing) from
-**Ask** (questions and search, summaries and comparisons, and visual review).
-Choose documents under **Library → Documents**; the selection is shared across
-workspaces. Use **Library → Processing** to index or prepare documents.
-The latest result, request progress, and cancellation remain available when you
-switch sections.
+The sidebar separates **Library** (Documents and secondary Preparation & activity)
+from **Ask** (Ask documents and Summarize & compare), with **Settings** below.
+Search or filter documents under **Library → Documents**; use **Select all** or **Deselect
+all** to change the selection in bulk. Queued and failed documents can be selected
+for processing, but queries require prepared versions. The selection is shared
+across workspaces.
+Use **Choose documents** on an Ask page to review and apply question scope.
+**Select All** selects every selectable document; **Deselect All** clears the
+chooser. Changes take effect only after **Use these documents**.
+The latest result stays with its workspace, while progress and cancellation
+remain available across sections. During work, the activity panel shows elapsed
+time and the current step; technical history is expandable.
+It does not estimate overall completion.
 The server listens only on `127.0.0.1`; stop it with Ctrl+C.
-For experimental note-assisted focused questions, first **Index selected
-documents**, then choose **Prepare notes** with the intended answer model.
-Preparation can take substantial time and supports up to four documents.
-Choose **Ask → Ask & search**, select **Ask a question**, and check **Use
+For experimental note-assisted focused questions, enable **Prepare reusable
+notes** during Processing. Notes use the saved preparation model; focused
+answers use the saved answer model independently.
+Choose **Ask → Ask documents**, select **Ask a question**, and check **Use
 prepared notes** under **Advanced options**. Notes help select
 original passages; they are not verified facts, can miss relevant material, and
 do not make an answer exhaustive. Summaries, comparisons, exhaustive lists,
 calculations, advice, and the medical model do not use this option. Reprepare
-after a document, model, or embedding model changes. Existing summaries are
+after a document, preparation model, or embedding model changes. Changing only
+the answer model does not require preparing notes again. Existing summaries are
 unchanged. A small synthetic Qwen test is not evidence of speed or accuracy on
 your documents; DeepSeek preparation timed out in a preliminary test.
-To process the whole document list, choose an answer model and click **Index
-and prepare all documents**. The app first refreshes saved folders, then
-processes the updated catalogue. Use **Index and prepare selected documents**
-to retry a selection; it refreshes selected sources in saved folders first.
-Set the preparation budget per document if needed.
-Current indexes and notes for that model are reused; missing or changed stages
-are processed. Documents without an extracted version are reported as
-unavailable, and a failure on one document does not stop the others. Review the
-per-document results and rerun to retry failures. Cancellation stops at a safe
-point; already completed work remains available.
-The status list shows saved versions and whether an index or notes for the
-selected model exist; processing validates their compatibility. A failed
-refresh or missing source is reported, and the previous version is not
-processed in that batch. Files are not monitored between refreshes.
+**Prepare entire library** discovers saved-folder files and prepares the whole
+catalogue; **Prepare selected documents** retries just the selection, including
+individually imported files. Valid extraction, indexes, page images, notes, and
+note checkpoints are reused. The note-preparation budget applies per document,
+not to the whole repository. Failures are reported per document without stopping
+the rest. Cancellation or restart preserves saved work; rerun Processing to resume.
+
+Readiness is persisted and shown as **Waiting to prepare**, **Getting ready**, **Ready**,
+**Ready with limitations**, **Update found**, or **Couldn't prepare**. A note failure does
+not discard usable source text and indexes. An image without OCR text can be
+ready for visual review but not text questions. Newly discovered changes block
+queries until processed; older versions are preserved, not silently substituted.
+Files are not monitored between scans. Queries never run extraction, OCR,
+indexing, or general note preparation. A blocker offers **Open preparation** or
+an explicit **Use only ready selected documents** action; nothing is silently
+excluded. **Rebuild the search index** is available for repair and invalidates
+repository readiness until affected documents are reprocessed.
+
+**Archive readiness** appears on Overview and Documents, including when you return
+the next day. It shows counts for ready documents, limitations, active processing,
+documents needing processing, and failures, plus text/visual readiness totals.
+In **Documents** and **Processing**, familiar icons accompany labeled badges:
+✓ ready, ⚠ limitations, ↻ processing or pending updates, ⏳ awaiting processing,
+and ✕ failed. Color is supplementary, not the only status indicator.
+Successful processing saves a **Last processed** timestamp, displayed in local
+time after restarts. Older processed documents show **Completion time not
+recorded** rather than an invented date; they remain usable. Timestamps describe
+the last successful processing, not a guarantee that source files have not changed.
+
+Answers include expandable source excerpts. PDF and image citations open their
+original pages with pagination, zoom, pan, and a resizable viewer.
+Opening a source does not change your question scope. Preparation budgets,
+repair operations, optional notes, and raw reports are secondary controls.
+
+**Settings → Local AI settings** holds persistent role-based defaults:
+`qwen3.5:4b` for reusable notes and `deepseek-r1:8b` for answers, summaries, and
+comparisons. Choose **Save model defaults** to apply changes; routine Processing
+and Ask actions select the appropriate role automatically. Planning uses
+`qwen3.5:4b`; indexing uses `nomic-embed-text`. Missing required models produce
+explicit setup errors with no automatic substitution. Optional note failures
+still permit readiness with limitations; visual-only preparation needs no chat
+or embedding model. Settings also offers **Check installed models** and
+**Qualify installed vision models**. Medical answers remain explicit opt-in.
+Availability is not task certification and models are never downloaded automatically.
 Use **Cancel request** to stop a running browser request at a safe point.
 Some synchronous steps must finish first. If the connection is interrupted,
 the same browser tab can reconnect to the running request and cancel it, even
@@ -170,8 +211,16 @@ can reuse validated checkpoints and gets a fresh budget. Select **Start from
 scratch** to bypass checkpoint reads and writes for a timing run; existing
 checkpoints remain intact.
 
-For image-based answers, install at least one local model (`ollama pull gemma3:4b`,
-`ollama pull qwen3.5:4b`, or `ollama pull qwen3-vl:8b-instruct`), then run:
+To preview a stored original without a model, select one PDF or single-frame
+image and open **Visual review**. Page 1 appears automatically; use the preview
+controls to browse other pages. Select the image to open a resizable panel that
+fits the whole page and offers pagination, zoom, and pan. This does not change
+the pages selected for review.
+
+For image-based answers, prepare the document in **Processing**, install at least
+one local model (`ollama pull gemma3:4b`, `ollama pull qwen3.5:4b`, or
+`ollama pull qwen3-vl:8b-instruct`), then choose **Qualify installed vision models**
+in **Settings**. The equivalent manual command is:
 
 ```bash
 .venv/bin/python document_library.py qualify-vision
@@ -183,7 +232,7 @@ passes, visual review is unavailable. Re-run qualification if the selected
 model changes. This narrow benchmark does not establish accuracy on your
 documents or on requests to list all charges.
 
-Choose **Visual review** in the browser. Select one PDF or single-frame image;
+Choose **Ask documents → Ask about page images** in the browser. Select one PDF or single-frame image;
 the editable page field defaults to the full page range, such as `1-53`. You
 can enter smaller ranges or individual pages, such as `1-5, 8`. Reviewing many
 pages may take a long time. The model reviews the stored original page images,

@@ -17,6 +17,7 @@ import document_vision_benchmark as benchmark
 from app_logging import ModelJSONCapture
 from document_cancellation import RequestCancelled, request_cancellation
 from document_library import DocumentLibrary, DocumentQueryError, Extraction
+from document_progress import progress_callback
 
 
 @pytest.fixture
@@ -85,7 +86,14 @@ def test_review_processes_full_53_page_document_one_at_a_time(tmp_path, monkeypa
 
     monkeypatch.setattr(vision, "review_images", review)
     monkeypatch.setattr(benchmark, "qualified_model", lambda _: ("gemma3:4b", 7))
-    result = vision.visual_review(library, identifier, "Question", list(range(1, 54)))
+    progress = []
+    token = progress_callback.set(progress.append)
+    try:
+        result = vision.visual_review(library, identifier, "Question", list(range(1, 54)))
+    finally:
+        progress_callback.reset(token)
+    assert progress[0:2] == ["Rendering page 1 (1/53)", "Reviewing page 1 (1/53)"]
+    assert progress[-1] == "Reviewing page 53 (53/53)"
     assert len(seen) == 53 and len(set(seen)) == 53
     assert result["coverage"]["pages_reviewed"] == list(range(1, 54))
     assert "Page 53: Answer 53" in result["formatted"]

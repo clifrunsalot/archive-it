@@ -1110,6 +1110,7 @@ def test_deepseek_repeated_truncation_publishes_nothing(indexed, monkeypatch, sy
 @pytest.mark.parametrize("failure", ["timeout", "truncated"])
 def test_focused_recovery_preserves_evidence_capture_and_deadline(indexed, monkeypatch, failure):
     from chatbot_tech_doc import get_llm
+    from document_progress import progress_callback
 
     _, engine, ids = indexed
     calls = []
@@ -1123,7 +1124,14 @@ def test_focused_recovery_preserves_evidence_capture_and_deadline(indexed, monke
         return findings_message("Pets require consent.")
 
     monkeypatch.setattr("document_answers.invoke_with_deadline", invoke)
-    result = engine.answer("Pets?", get_llm("deepseek-r1:8b"), ids[:1], log_prompts=True)
+    progress = []
+    token = progress_callback.set(progress.append)
+    try:
+        result = engine.answer("Pets?", get_llm("deepseek-r1:8b"), ids[:1], log_prompts=True)
+    finally:
+        progress_callback.reset(token)
+    expected_reason = "model request deadline" if failure == "timeout" else "incomplete response"
+    assert f"Focused answer: retrying after {expected_reason}" in progress
     assert len(calls) == result.coverage["model_requests"] == 2
     assert calls[0][0].bound.model == "deepseek-r1:8b"
     assert calls[1][0].bound.model == "qwen3.5:4b"

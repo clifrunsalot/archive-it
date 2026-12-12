@@ -20,7 +20,7 @@ import document_web
 from document_cancellation import check_cancelled
 from document_progress import report_progress
 from document_library import DocumentLibrary, DocumentQueryError, Extraction
-from document_search import AnswerResult
+from document_search import AnswerResult, index_profile, source_label
 from document_web import PAGE, DocumentWebApp, LocalHTTPServer, RequestHandler, serve
 from medical_model import MEDICAL_MODEL, MEDICAL_NOTICE
 
@@ -60,6 +60,9 @@ def web_context(tmp_path):
         return session
 
     app = DocumentWebApp(library, create_session)
+    for snapshot in library.snapshots():
+        app.processing.publish(snapshot.document_id, snapshot.version_id,
+                               index_profile(document_web.EMBEDDING_MODEL), None, [])
     return library, identifiers, app, sessions
 
 
@@ -112,7 +115,7 @@ def test_dropdown_choices_have_purpose_descriptions(web_context):
     parser = DropdownParser()
     parser.feed(PAGE)
     assert set(parser.choices["action"]) == {
-        "ask", "search", "summarize", "compare", "index", "prepare", "visual_review",
+        "ask", "search", "summarize", "compare", "process_selected", "index", "prepare", "visual_review",
     }
     assert set(parser.choices["format"]) == {"prose", "list", "ascii_table", "csv"}
     assert all(text for options in parser.choices.values() for text in options.values())
@@ -126,6 +129,35 @@ def test_dropdown_choices_have_purpose_descriptions(web_context):
 def test_reset_button_does_not_shadow_form_reset():
     assert 'id="reset-fields"' in PAGE
     assert 'id="reset"' not in PAGE
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_reset_preserves_model_choices_in_settings():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const page = require("node:fs").readFileSync(0, "utf8");
+const reset = page.slice(page.indexOf('resetButton.addEventListener("click"'),
+                         page.indexOf('form.addEventListener("submit"'));
+const modelNode = {value: "qwen3.5:4b"}, preparationModelNode = {value: "deepseek-r1:8b"};
+let click;
+const context = vm.createContext({
+  resetButton: {addEventListener(_, callback) { click = callback; }},
+  activeRequest: null, modelNode, preparationModelNode,
+  folderPathNode: {value: ""}, foldersNode: {value: ""}, filePathNode: {value: ""},
+  form: {reset() { modelNode.value = "deepseek-r1:8b"; preparationModelNode.value = "qwen3.5:4b"; }},
+  documentsNode: {options: []}, pageDocument: null, pageEdit: 0, maxVisualPages: 0,
+  pageCountNode: {}, pageActions: {ask: ["ask"]}, selectedActions: {}, currentPage: "ask",
+  navigate() {}, formatNode: {dispatchEvent() {}}, Event, updateScope() {}, statusNode: {},
+});
+vm.runInContext(reset, context);
+click();
+assert.equal(modelNode.value, "qwen3.5:4b");
+assert.equal(preparationModelNode.value, "deepseek-r1:8b");
+"""
+    result = subprocess.run(["node", "-e", script], input=PAGE, capture_output=True,
+                            text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 def test_shared_query_controls_move_together_between_workspaces():
@@ -151,11 +183,14 @@ def test_shared_query_controls_move_together_between_workspaces():
 
     parser = AncestorParser()
     parser.feed(PAGE)
-    for identifier in ("action", "model", "format", "pages", "question", "submit",
+    for identifier in ("action", "format", "pages", "question", "submit",
                        "reset-fields", "process-all", "process-selected"):
         assert "shared-controls" in parser.ancestors[identifier]
         assert "query-form" in parser.ancestors[identifier]
     assert "shared-controls" not in parser.ancestors["selected-list"]
+    for identifier in ("model", "preparation-model"):
+        assert "shared-controls" not in parser.ancestors[identifier]
+        assert "query-form" in parser.ancestors[identifier]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
@@ -166,7 +201,7 @@ const vm = require("node:vm");
 const page = require("node:fs").readFileSync(0, "utf8");
 const navigation = page.slice(page.indexOf("const pageActions ="),
                               page.indexOf("function addText("));
-const pages = ["documents", "import", "processing", "ask", "synthesis", "visual"];
+const pages = ["overview", "documents", "import", "processing", "ask", "synthesis", "visual", "settings"];
 const views = pages.map(name => ({dataset: {view: name}, hidden: false}));
 const buttons = pages.map(name => ({
   dataset: {page: name}, attributes: {},
@@ -184,7 +219,7 @@ const summaries = [{}, {}];
 const checkboxes = [{value: "one"}, {value: "two"}];
 const handlers = {};
 const actionNode = {
-  value: "ask", options: ["ask", "search", "summarize", "compare", "index", "prepare", "visual_review"]
+  value: "ask", options: ["ask", "search", "summarize", "compare", "process_selected", "index", "prepare", "visual_review"]
     .map(value => ({value})),
   addEventListener(name, callback) { handlers[name] = callback; },
   dispatchEvent(event) { handlers[event.type]?.(); },
@@ -213,6 +248,7 @@ const context = vm.createContext({
   addText() {},
   documentOptions: [{id: "one", filename: "first.txt"}, {id: "two", filename: "second.txt"}],
   sharedControls: {question: "Keep this question"},
+  arrangeWorkspace() {},
   sidebar: {classList: {remove() {}}},
   menuButton: {setAttribute() {}, addEventListener() {}},
 });
@@ -234,9 +270,16 @@ assert.equal(checkboxes[0].checked, true);
 assert.equal(checkboxes[1].checked, true);
 assert.equal(views.find(view => view.dataset.view === "processing").hidden, false);
 assert.equal(buttons.find(button => button.dataset.page === "processing").attributes["aria-current"], "page");
-assert.deepEqual(actionNode.options.filter(option => !option.disabled).map(option => option.value), ["index", "prepare"]);
+assert.deepEqual(actionNode.options.filter(option => !option.disabled).map(option => option.value), ["process_selected", "index", "prepare"]);
 vm.runInContext('navigate("ask", false)', context);
 assert.equal(actionNode.value, "search");
+assert.equal(slots.ask.child, slots.processing.child);
+vm.runInContext('navigate("settings", false)', context);
+assert.equal(slots.ask.child, slots.processing.child);
+assert.equal(labels.breadcrumb.textContent, "Setup / Settings");
+assert.equal(views.find(view => view.dataset.view === "settings").hidden, false);
+vm.runInContext('navigate("overview", false)', context);
+assert.equal(labels.breadcrumb.textContent, "Overview");
 assert.equal(slots.ask.child, slots.processing.child);
 """
     node = shutil.which("node")
@@ -245,6 +288,135 @@ assert.equal(slots.ask.child, slots.processing.child);
         [node, "-e", script], input=PAGE, capture_output=True,
         text=True, timeout=10,
     )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_bulk_document_selection_skips_unavailable_and_notifies_listeners():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const page = require("node:fs").readFileSync(0, "utf8");
+const selection = page.slice(page.indexOf("function setAllDocumentsSelected("),
+                             page.indexOf("function renderProcessingStatus("));
+const controls = {};
+const options = [
+  {value: "one", selected: true, disabled: false},
+  {value: "two", selected: false, disabled: false},
+  {value: "unavailable", selected: false, disabled: true},
+];
+let updates = [];
+const documentsNode = {
+  options,
+  dispatchEvent(event) {
+    assert.equal(event.type, "change");
+    updates.push(this.options.filter(option => option.selected).map(option => option.value));
+  },
+};
+const document = {
+  querySelector(selector) {
+    return {addEventListener: (_, callback) => { controls[selector] = callback; }};
+  },
+};
+vm.runInNewContext(selection, {document, documentsNode, Event});
+controls["#select-all"]();
+assert.deepEqual(updates.at(-1), ["one", "two"]);
+assert.equal(options[2].selected, false);
+controls["#deselect-all"]();
+assert.deepEqual(updates.at(-1), []);
+controls["#select-all"]();
+assert.deepEqual(updates.at(-1), ["one", "two"]);
+options.length = 0;
+controls["#deselect-all"]();
+controls["#select-all"]();
+assert.deepEqual(updates.at(-1), []);
+assert.equal(updates.length, 5);
+"""
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, "-e", script], input=PAGE, capture_output=True,
+        text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_archive_summary_and_document_badges_show_readiness_without_reprocessing():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(0, "utf8");
+class Element {
+  constructor(tag) { this.tag = tag; this.children = []; this.textContent = ""; this.attributes = {}; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener() {}
+}
+function text(element) { return [element.textContent, ...element.children.map(text)].join(" "); }
+const nodes = {};
+nodes["#document-search"] = {value: ""};
+nodes["#document-filter"] = {value: "all"};
+const document = {
+  createElement: tag => new Element(tag),
+  querySelector: selector => nodes[selector] ||= new Element("div")
+};
+const states = ["ready", "ready_with_limitations", "processing", "awaiting_processing", "update_pending", "failed", "unknown"];
+const entries = states.map((state, index) => ({
+  id: String(index), filename: `document-${index}.pdf`, selectable: true, available: true,
+  processing: {state, stage: "index", text_ready: index === 0, visual_ready: index <= 1,
+    completed_at: index === 0 ? "2026-12-10T12:00:00Z" : null,
+    limitations: index === 1 ? ["OCR requires review"] : [], error: index === 5 ? "Source missing" : null}
+}));
+const context = vm.createContext({
+  document, documentOptions: entries,
+  documentsNode: {selectedOptions: [{value: "0"}], options: []}
+});
+vm.runInContext(html.slice(html.indexOf("function addText("), html.indexOf("function arrangeWorkspace("))
+  + html.slice(html.indexOf("function documentStatus("), html.indexOf('document.querySelector("#document-search").addEventListener')), context);
+vm.runInContext("renderArchiveSummary(); renderDocumentChoices()", context);
+assert.match(nodes["#archive-summary-message"].textContent, /2 of 7 documents/);
+assert.match(nodes["#archive-capabilities"].textContent, /Text-query ready: 1 · Visual pages ready: 2/);
+assert.match(nodes["#archive-completed"].textContent, /Latest successful document processing/);
+assert.match(nodes["#archive-completed"].textContent, /1 prepared document\(s\) have no recorded/);
+assert.deepEqual(nodes["#archive-counts"].children.map(card => card.children[0].textContent), ["1", "1", "1", "3", "1"]);
+const choices = nodes["#document-choices"].children;
+assert.equal(choices[0].children[0].checked, true);
+assert.equal(choices[1].children[0].checked, false);
+assert.match(text(choices[1]), /⚠ Ready with limitations/);
+assert.match(text(choices[1]), /Visual pages ready/);
+assert.doesNotMatch(text(choices[1]), /Text-query ready/);
+assert.match(text(choices[1]), /Completion time not recorded/);
+assert.match(text(choices[2]), /↻ Getting ready.*Current step: index/);
+assert.match(text(choices[3]), /⏳ Waiting to prepare/);
+assert.match(text(choices[4]), /↻ Update found/);
+assert.match(text(choices[5]), /✕ Couldn't prepare.*Source missing/);
+assert.match(text(choices[6]), /Status unavailable/);
+const badge = choices[0].children[2].children[1];
+assert.equal(badge.children[0].attributes["aria-hidden"], "true");
+assert.equal(badge.children[1].textContent, "Ready");
+entries[2].processing.state = "ready";
+entries[2].processing.text_ready = true;
+vm.runInContext("renderArchiveSummary()", context);
+assert.match(nodes["#archive-summary-message"].textContent, /3 of 7/);
+entries.length = 0;
+vm.runInContext("renderArchiveSummary()", context);
+assert.match(nodes["#archive-summary-message"].textContent, /No documents/);
+assert.match(nodes["#archive-completed"].textContent, /No successful processing completion/);
+entries.push(...states.map((state, index) => ({id:String(index),filename:`document-${index}.pdf`,
+  processing:{state, limitations:[]}, available:true})));
+nodes["#document-search"].value = "document-1";
+vm.runInContext("renderDocumentChoices()", context);
+assert.equal(nodes["#document-choices"].children.length, 1);
+assert.match(text(nodes["#document-choices"].children[0]), /document-1/);
+nodes["#document-search"].value = "";
+nodes["#document-filter"].value = "ready";
+vm.runInContext("renderDocumentChoices()", context);
+assert.equal(nodes["#document-choices"].children.length, 2);
+"""
+    result = subprocess.run([shutil.which("node"), "-e", script], input=PAGE,
+                            capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
 
@@ -338,6 +510,8 @@ def test_folder_refresh_tracks_new_changed_missing_and_failed_sources(web_contex
     first = json.loads(refresh["formatted"])
     assert [(item["filename"], item["status"]) for item in first] == [("new.txt", "new")]
     identifier = first[0]["document_id"]
+    assert next(item for item in library.list_documents() if item["id"] == identifier)["current_version"] is None
+    library.ingest(source)
     original_version = library.snapshots([identifier])[0].version_id
 
     refresh = app.execute(request_payload([], action="refresh_folders", question=""))
@@ -345,16 +519,19 @@ def test_folder_refresh_tracks_new_changed_missing_and_failed_sources(web_contex
     source.write_text("Revised.")
     refresh = app.execute(request_payload([], action="refresh_folders", question=""))
     assert json.loads(refresh["formatted"])[0]["status"] == "updated"
+    assert library.snapshots([identifier])[0].version_id == original_version
+    library.ingest(source)
     assert library.snapshots([identifier])[0].version_id != original_version
     source.write_text("Original.")
     refresh = app.execute(request_payload([], action="refresh_folders", question=""))
     assert json.loads(refresh["formatted"])[0]["status"] == "updated"
+    library.ingest(source)
     assert library.snapshots([identifier])[0].version_id == original_version
 
     source.write_bytes(b"\xff")
     refresh = app.execute(request_payload([], action="refresh_folders", question=""))
-    assert json.loads(refresh["formatted"])[0]["status"] == "failed"
-    assert refresh["coverage"]["failed_refreshes"] == 1
+    assert json.loads(refresh["formatted"])[0]["status"] == "updated"
+    assert refresh["coverage"]["failed_refreshes"] == 0
     source.unlink()
     refresh = app.execute(request_payload([], action="refresh_folders", question=""))
     assert json.loads(refresh["formatted"])[0]["error"] == "Source file is missing."
@@ -397,6 +574,208 @@ def test_folder_chooser_cancel_and_failures_are_explicit(web_context, monkeypatc
         app.execute(request_payload([], action="choose_folder", question=""))
 
 
+def test_native_file_selection_queues_without_parsing_and_reports_partial_failure(
+    web_context, tmp_path, monkeypatch,
+):
+    library, _, app, sessions = web_context
+    source = tmp_path / "Notes with spaces\nand a newline.txt"
+    source.write_text("Do not parse during addition.")
+    missing = tmp_path / "missing.txt"
+    monkeypatch.setattr(document_web.sys, "platform", "darwin")
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 0, stdout=f"{source}\0{missing}\n", stderr="",
+    ))
+    monkeypatch.setattr(document_web.subprocess, "run", run)
+    ingest = Mock(side_effect=AssertionError("Addition must not parse documents."))
+    monkeypatch.setattr(library, "ingest", ingest)
+
+    result = app.execute(request_payload([], action="choose_files", question=""))
+
+    assert len(result["coverage"]["queued_documents"]) == 1
+    assert result["coverage"]["failed_documents"] == 1
+    assert "missing.txt" in result["warnings"][0]
+    entry = next(item for item in app.options()["documents"] if item["filename"] == source.name)
+    assert entry["processing"]["state"] == "awaiting_processing"
+    assert next(item for item in library.list_documents() if item["id"] == entry["id"])["current_version"] is None
+    assert sessions == []
+    ingest.assert_not_called()
+    run.assert_called_once_with(
+        ["/usr/bin/osascript", "-e", document_web.FILE_DIALOG_SCRIPT],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+
+
+def test_native_file_selection_cancellation_and_limit_do_not_queue(web_context, monkeypatch):
+    _, _, app, _ = web_context
+    choose = Mock(return_value=None)
+    monkeypatch.setattr(document_web, "choose_local_files", choose)
+    queue = Mock(side_effect=AssertionError("No files should be queued."))
+    monkeypatch.setattr(app.processing, "queue", queue)
+    result = app.execute(request_payload([], action="choose_files", question=""))
+    assert result["coverage"]["cancelled"] is True
+    assert result["coverage"]["queued_documents"] == []
+    choose.return_value = ["/example.txt"] * 101
+    with pytest.raises(DocumentQueryError, match="at most 100"):
+        app.execute(request_payload([], action="choose_files", question=""))
+    queue.assert_not_called()
+
+
+def test_search_exposes_structured_sources_and_preserves_evidence(web_context):
+    library, identifiers, app, _ = web_context
+    snapshot = library.snapshots(identifiers[:1])[0]
+    record = {
+        "label": 1, "document_id": snapshot.document_id, "version_id": snapshot.version_id,
+        "source_path": str(snapshot.source_path), "segment": 1, "location": {"page": 2},
+        "quality": {"status": "complete", "issues": []}, "latest_attempt_status": "extracted",
+        "text": "First document.",
+    }
+    session = FakeSession()
+    session.search.search.return_value = {"passages": [record], "coverage": {"exhaustive": False}}
+    app.session_factory = lambda document_ids, model: session
+
+    result = app.execute(request_payload(identifiers, action="search"))
+
+    assert result["source_links"] == [{
+        "label": 1, "document_id": snapshot.document_id, "version_id": snapshot.version_id,
+        "filename": "first.txt", "location": {"page": 2}, "page": 2, "excerpt": "First document.",
+    }]
+    assert result["evidence"] == [source_label(record)]
+    assert result["answer"] == "Retrieved passages (search output, not a generated answer)."
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_scope_bulk_selection_is_staged_and_skips_disabled_documents():
+    script = r"""
+const assert = require("node:assert/strict"), vm = require("node:vm");
+const html = require("node:fs").readFileSync(0, "utf8");
+const inputs = [
+  {value:"ready", checked:true, disabled:false},
+  {value:"waiting", checked:false, disabled:false},
+  {value:"unavailable", checked:false, disabled:true},
+];
+const nodes = {};
+const options = inputs.map(input => ({value:input.value, selected:input.checked}));
+let changes = 0, closed = false;
+const context = vm.createContext({
+  document: {
+    querySelector: key => nodes[key] ??= {
+      addEventListener(_, callback){this.click=callback;}, close(){closed=true;},
+    },
+    querySelectorAll: key => key.endsWith(":checked") ? inputs.filter(input=>input.checked) : inputs,
+  },
+  documentsNode:{options, dispatchEvent(){changes++;}},
+  resultNode:{replaceChildren(){}}, activeRequest:null, statusNode:{textContent:""},
+  Event:class {},
+});
+vm.runInContext(html.slice(html.indexOf('document.querySelector("#scope-select-all").addEventListener'),
+  html.indexOf('document.querySelector("#scope-ready").addEventListener')), context);
+nodes["#scope-select-all"].click();
+assert.deepEqual(inputs.map(input=>input.checked), [true,true,false]);
+assert.deepEqual(options.map(option=>option.selected), [true,false,false]);
+assert.equal(changes, 0);
+nodes["#scope-apply"].click();
+assert.deepEqual(options.map(option=>option.selected), [true,true,false]);
+assert.equal(changes, 1);
+assert.equal(closed, true);
+inputs[2].checked = true;
+nodes["#scope-deselect-all"].click();
+assert.ok(inputs.every(input=>!input.checked));
+assert.deepEqual(options.map(option=>option.selected), [true,true,false]);
+nodes["#scope-apply"].click();
+assert.ok(options.every(option=>!option.selected));
+"""
+    result = subprocess.run(
+        [shutil.which("node"), "-e", script], input=PAGE, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_query_readiness_blocks_unprepared_oversized_and_busy_scope():
+    script = r"""
+const assert = require("node:assert/strict"), vm = require("node:vm");
+const html = require("node:fs").readFileSync(0, "utf8");
+const nodes = {};
+const context = vm.createContext({
+  document: {querySelector: key => nodes[key] ??= {hidden:false, textContent:""}},
+  documentsNode: {selectedOptions: [{value:"1"}, {value:"2"}]},
+  documentOptions: [
+    {id:"1", filename:"Ready.txt", processing:{state:"ready", text_ready:true}},
+    {id:"2", filename:"Waiting.txt", processing:{state:"awaiting_processing", text_ready:false}},
+  ],
+  actionNode: {value:"ask"}, submitButton:{disabled:false}, activeRequest:null,
+});
+vm.runInContext(html.slice(html.indexOf("function renderQueryReadiness("),
+  html.indexOf('documentsNode.addEventListener("change", renderQueryReadiness)')), context);
+vm.runInContext("renderQueryReadiness()", context);
+assert.equal(context.submitButton.disabled, true);
+assert.match(nodes["#query-readiness-message"].textContent, /Prepare these documents.*Waiting.txt/);
+assert.equal(nodes["#query-readiness-actions"].hidden, false);
+context.documentsNode.selectedOptions = [{value:"1"}];
+vm.runInContext("renderQueryReadiness()", context);
+assert.equal(context.submitButton.disabled, false);
+context.activeRequest = {};
+vm.runInContext("renderQueryReadiness()", context);
+assert.equal(context.submitButton.disabled, true);
+context.activeRequest = null;
+context.documentOptions = Array.from({length:101}, (_, index) => ({
+  id:String(index), filename:"Ready.txt", processing:{state:"ready", text_ready:true},
+}));
+context.documentsNode.selectedOptions = context.documentOptions.map(entry => ({value:entry.id}));
+vm.runInContext("renderQueryReadiness()", context);
+assert.equal(context.submitButton.disabled, true);
+assert.match(nodes["#query-readiness-message"].textContent, /at most 100 documents/);
+context.actionNode.value = "visual_review";
+vm.runInContext("renderQueryReadiness()", context);
+assert.match(nodes["#query-readiness-message"].textContent, /Choose one document/);
+"""
+    result = subprocess.run(
+        [shutil.which("node"), "-e", script], input=PAGE, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_original_source_opens_cited_page_and_rejects_changed_or_invalid_source():
+    script = r"""
+const assert = require("node:assert/strict"), vm = require("node:vm");
+const html = require("node:fs").readFileSync(0, "utf8");
+const context = vm.createContext({
+  sourceRequest:0, statusNode:{textContent:""}, previewDocument:null, directSource:false,
+  documentOptions:[{id:"doc", filename:"Agreement.pdf"}],
+  document:{querySelector:()=>({textContent:""})},
+  fetch:async()=>({ok:true, json:async()=>({version_id:3, page_count:2})}),
+  previewPage:{max:""}, previewDialogStatus:{textContent:"", hidden:true},
+  previewDialog:{open:false, showModal(){this.open=true;}},
+  updateViewerPage(){}, showPreviewPage(page){context.shownPage=page;},
+});
+vm.runInContext(html.slice(html.indexOf("async function openOriginalSource("),
+  html.indexOf("function renderOverview(")), context);
+(async()=>{
+  await vm.runInContext('openOriginalSource("doc", 2, 3)', context);
+  assert.equal(context.shownPage, 2);
+  assert.equal(context.previewDialog.open, true);
+  assert.equal(context.directSource, true);
+  assert.equal(context.previewDocument.version, 3);
+  assert.match(context.statusNode.textContent, /Source viewer opened/);
+  context.previewDialog.open = false;
+  context.shownPage = null;
+  await vm.runInContext('openOriginalSource("doc", 2, 4)', context);
+  assert.match(context.statusNode.textContent, /changed after the answer/);
+  assert.equal(context.previewDialog.open, false);
+  assert.equal(context.shownPage, null);
+  await vm.runInContext('openOriginalSource("doc", 3, 3)', context);
+  assert.match(context.statusNode.textContent, /cited page is not available/);
+  assert.equal(context.previewDialog.open, false);
+  assert.equal(context.shownPage, null);
+})().catch(error=>{console.error(error); process.exit(1);});
+"""
+    result = subprocess.run(
+        [shutil.which("node"), "-e", script], input=PAGE, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_import_file_reuses_identity_and_reports_errors(web_context, tmp_path):
     library, _, app, _ = web_context
     source = tmp_path / "import.txt"
@@ -404,14 +783,17 @@ def test_import_file_reuses_identity_and_reports_errors(web_context, tmp_path):
     app.execute(request_payload([], action="import_file", file=str(source), question=""))
     document = next(item for item in library.list_documents() if item["source_path"] == str(source))
     original_version = document["current_version"]
+    assert original_version is None
     source.write_text("Updated.")
     app.execute(request_payload([], action="import_file", file=str(source), question=""))
-    assert library.snapshots([document["id"]])[0].version_id != original_version
+    assert next(item for item in library.list_documents() if item["id"] == document["id"])["current_version"] is None
+    queued = next(item for item in app.options()["documents"] if item["id"] == document["id"])
+    assert queued["processing"]["state"] == "awaiting_processing"
     with pytest.raises(DocumentQueryError, match="absolute"):
         app.execute(request_payload([], action="import_file", file="relative.txt", question=""))
     source.write_bytes(b"\xff")
-    with pytest.raises(DocumentQueryError, match="Import failed"):
-        app.execute(request_payload([], action="import_file", file=str(source), question=""))
+    app.execute(request_payload([], action="import_file", file=str(source), question=""))
+    assert next(item for item in library.list_documents() if item["id"] == document["id"])["current_version"] is None
 
 
 def test_bulk_refreshes_before_processing_and_skips_failed_updated_source(web_context, tmp_path, monkeypatch):
@@ -441,9 +823,10 @@ def test_bulk_refreshes_before_processing_and_skips_failed_updated_source(web_co
     by_name = {item["filename"]: item for item in output["documents"]}
     assert by_name["file.txt"]["document_id"] == identifier
     assert by_name["file.txt"]["index"] == "skipped"
-    assert "previous version was not processed" in by_name["file.txt"]["error"]
+    assert by_name["file.txt"]["extraction"] == "failed"
+    assert by_name["file.txt"]["error"] == "invalid_utf8"
     assert by_name["new.txt"]["notes"] == "prepared"
-    assert response["coverage"]["failed_refreshes"] == 1
+    assert response["coverage"]["failed_documents"] == 1
 
 
 def test_selected_processing_retries_only_chosen_document(web_context, monkeypatch):
@@ -511,10 +894,10 @@ def test_processing_status_reports_saved_stages_per_current_version(web_context)
         connection.execute("INSERT INTO prepared_notes VALUES (?, ?)",
                            (snapshot.version_id, json.dumps({"generator": "qwen3.5:4b"})))
     docs = {item["id"]: item for item in app.options()["documents"]}
-    assert docs[identifiers[0]]["processing"] == {
-        "index_saved": True, "note_models": ["qwen3.5:4b"],
-    }
-    assert docs[identifiers[1]]["processing"] == {"index_saved": False, "note_models": []}
+    assert docs[identifiers[0]]["processing"]["index_saved"] is True
+    assert docs[identifiers[0]]["processing"]["note_models"] == ["qwen3.5:4b"]
+    assert docs[identifiers[1]]["processing"]["index_saved"] is False
+    assert docs[identifiers[1]]["processing"]["note_models"] == []
 
 
 def test_bulk_processing_continues_after_failure_and_reports_unavailable(web_context, tmp_path, monkeypatch):
@@ -542,7 +925,7 @@ def test_bulk_processing_continues_after_failure_and_reports_unavailable(web_con
     assert [item["index"] for item in results] == ["failed", "indexed", "skipped"]
     assert [item["notes"] for item in results] == ["skipped", "prepared", "skipped"]
     assert results[0]["error"] == "Index failure"
-    assert response["coverage"]["failed_documents"] == 1
+    assert response["coverage"]["failed_documents"] == 2
     assert response["coverage"]["unavailable_documents"] == 1
     prepare.assert_called_once_with(library, sessions[0][2].search, sessions[0][2].model,
                                     [identifiers[1]], max_seconds=120, log_prompts=False)
@@ -776,12 +1159,14 @@ def test_synthesis_fresh_option_rejects_invalid_values(web_context, action, fres
 
 def test_visual_review_routes_explicit_pages_without_session_or_prompt_logging(web_context, monkeypatch):
     _, identifiers, app, sessions = web_context
+    app.processing.publish(identifiers[0], app.library.snapshots(identifiers[:1])[0].version_id,
+                           index_profile(document_web.EMBEDDING_MODEL), None, [], visual_ready=True)
     result = {"formatted": "Page 1", "coverage": {}, "evidence": [], "warnings": [], "previews": []}
     review = Mock(return_value=result)
     monkeypatch.setattr("document_web.visual_review", review)
     payload = request_payload(identifiers, action="visual_review", pages=[1])
     assert app.execute(payload) == result
-    review.assert_called_once_with(app.library, identifiers[0], "What is stated?", [1])
+    review.assert_called_once_with(app.library, identifiers[0], "What is stated?", [1], prepared_only=True)
     assert not sessions
     with pytest.raises(DocumentQueryError, match="no prompt logging"):
         app.execute(dict(payload, log_prompts=True))
@@ -872,6 +1257,253 @@ def test_local_http_server_accepts_same_origin_query_posts(web_context):
         thread.join(timeout=2)
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_enlarged_preview_controls():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const page = require("node:fs").readFileSync(0, "utf8");
+const viewer = page.slice(page.indexOf("let previewZoom = 100;"),
+                          page.indexOf("function clearVisualPreview("));
+function element() {
+  return {
+    events: {}, style: {}, dataset: {}, scrollLeft: 0, scrollTop: 0,
+    addEventListener(name, callback) { this.events[name] = callback; },
+    removeAttribute(name) { delete this[name]; },
+  };
+}
+const previewImage = element(), previewDialog = element(), previewViewport = element();
+const previewEnlarged = element(), previewDialogStatus = element(), previewZoomLevel = element();
+const viewerPrevious = element(), viewerNext = element(), viewerPage = element(), viewerPageCount = element();
+const previewDocument = {page: 2, count: 3};
+const requestedPages = [];
+const source = {src: "/page.png", alt: "Original document page 2", hidden: false};
+previewImage.querySelector = () => source;
+previewDialog.showModal = () => { previewDialog.open = true; };
+previewDialog.close = () => { previewDialog.open = false; previewDialog.events.close(); };
+previewDialog.getBoundingClientRect = () => ({width: 600, height: 500});
+const pan = element();
+pan.dataset = {panX: "120", panY: "0"};
+previewDialog.querySelectorAll = () => [pan];
+previewViewport.clientWidth = 600;
+previewViewport.clientHeight = 400;
+previewViewport.setPointerCapture = () => {};
+previewViewport.scrollBy = (x, y) => { previewViewport.scrollLeft += x; previewViewport.scrollTop += y; };
+previewEnlarged.naturalWidth = 1000;
+previewEnlarged.naturalHeight = 1500;
+const controls = {};
+const document = {querySelector: selector => controls[selector] ||= element()};
+let onResize;
+vm.runInNewContext(viewer, {
+  document, previewImage, previewDialog, previewViewport, previewEnlarged,
+  previewDialogStatus, previewZoomLevel, viewerPrevious, viewerNext, viewerPage, viewerPageCount,
+  previewDocument, previewRequest: 1, showPreviewPage: page => requestedPages.push(page),
+  ResizeObserver: class { constructor(callback) { onResize = callback; } observe() {} },
+});
+previewImage.events.click();
+assert.equal(previewDialog.open, true);
+assert.equal(previewEnlarged.src, source.src);
+assert.equal(previewEnlarged.alt, source.alt);
+previewEnlarged.events.load();
+assert.equal(previewEnlarged.style.width, "266px");
+previewViewport.clientHeight = 300;
+onResize();
+assert.equal(previewEnlarged.style.width, "200px");
+previewViewport.clientHeight = 400;
+onResize();
+assert.equal(viewerPage.value, "2");
+assert.equal(viewerPageCount.textContent, "of 3");
+viewerNext.events.click();
+viewerPrevious.events.click();
+assert.deepEqual(requestedPages, [3, 1]);
+viewerPage.value = "4";
+controls["#viewer-go"].events.click();
+assert.match(previewDialogStatus.textContent, /Enter a page from 1 to 3/);
+viewerPage.value = "3";
+controls["#viewer-go"].events.click();
+assert.deepEqual(requestedPages, [3, 1, 3]);
+controls["#preview-zoom-in"].events.click();
+assert.equal(previewEnlarged.style.width, "333px");
+for (let i = 0; i < 20; i++) controls["#preview-zoom-out"].events.click();
+assert.equal(previewZoomLevel.textContent, "50%");
+assert.equal(controls["#preview-zoom-out"].disabled, true);
+controls["#preview-zoom-reset"].events.click();
+assert.equal(previewZoomLevel.textContent, "100%");
+controls["#preview-larger"].events.click();
+assert.equal(previewDialog.style.width, "720px");
+pan.events.click();
+assert.equal(previewViewport.scrollLeft, 120);
+previewViewport.events.pointerdown({button: 0, pointerId: 1, clientX: 100, clientY: 100, preventDefault() {}});
+previewViewport.events.pointermove({pointerId: 1, clientX: 80, clientY: 90});
+assert.equal(previewViewport.scrollLeft, 140);
+assert.equal(previewViewport.scrollTop, 10);
+previewViewport.events.pointerup({pointerId: 1});
+previewEnlarged.events.error();
+assert.match(previewDialogStatus.textContent, /Could not load/);
+controls["#preview-close"].events.click();
+assert.equal(previewDialog.open, false);
+assert.equal(previewEnlarged.src, undefined);
+previewImage.events.click();
+previewDialog.events.keydown({key: "Escape", preventDefault() {}});
+assert.equal(previewDialog.open, false);
+"""
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, "-e", script], input=PAGE, capture_output=True,
+        text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_visual_preview_loads_before_review_and_tracks_selection():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const page = require("node:fs").readFileSync(0, "utf8");
+const preview = page.slice(page.indexOf("function clearVisualPreview("),
+                           page.indexOf('modelNode.addEventListener("change"'));
+function element() {
+  return {
+    hidden: true, disabled: false, value: "", textContent: "", children: [], events: {},
+    addEventListener(name, callback) { this.events[name] = callback; },
+    replaceChildren(...children) { this.children = children; },
+  };
+}
+const previewStatus = element(), previewControls = element(), previewPage = element();
+const previewImage = element(), previewPrevious = element(), previewNext = element();
+const previewGo = element(), pagesNode = element(), pageCountNode = element();
+let response = {page_count: 2, max_pages: 1000, version_id: 7};
+const document = {
+  createElement: () => element(),
+  querySelector: selector => {
+    assert.equal(selector, "#preview-go");
+    return previewGo;
+  },
+};
+const documentsNode = {selectedOptions: [{value: "first"}]};
+const context = vm.createContext({
+  document, documentsNode, pagesNode, pageCountNode, previewStatus, previewControls,
+  previewPage, previewImage, previewPrevious, previewNext, previewDialog: {open: false}, URLSearchParams,
+  previewRequest: 0, previewDocument: null, pageRequest: 0, pageEdit: 0, directSource: false,
+  pageDocument: null, maxVisualPages: 0, actionNode: {value: "visual_review"},
+  fetch: async () => ({ok: true, json: async () => response}),
+});
+vm.runInContext(preview, context);
+(async () => {
+  await vm.runInContext("updateVisualPages()", context);
+  assert.equal(previewControls.hidden, false);
+  assert.equal(pagesNode.value, "1-2");
+  assert.equal(previewImage.children[0].src,
+    "/api/visual-preview?document_id=first&version=7&page=1");
+  previewImage.children[0].events.load();
+  assert.equal(previewStatus.textContent, "Showing page 1 of 2.");
+  assert.equal(previewPrevious.disabled, true);
+  const firstImage = previewImage.children[0];
+  context.previewDialog.open = true;
+  context.previewEnlarged = element();
+  context.previewDialogStatus = element();
+  context.previewViewport = element();
+  context.updateViewerPage = () => {};
+  let enlargedImage;
+  context.loadEnlargedPreview = image => { enlargedImage = image; };
+  previewNext.events.click();
+  assert.match(previewImage.children[0].src, /page=2$/);
+  assert.equal(previewNext.disabled, true);
+  firstImage.events.load();
+  assert.equal(enlargedImage, undefined);
+  previewImage.children[0].events.load();
+  assert.equal(enlargedImage, previewImage.children[0]);
+  context.previewDialog.open = false;
+  previewPage.value = "3";
+  previewGo.events.click();
+  assert.equal(previewStatus.textContent, "Enter a preview page from 1 to 2.");
+  const staleImage = previewImage.children[0];
+  documentsNode.selectedOptions = [];
+  await vm.runInContext("updateVisualPages()", context);
+  staleImage.events.load();
+  assert.equal(previewControls.hidden, true);
+  assert.equal(previewImage.children.length, 0);
+  assert.match(previewStatus.textContent, /Select one/);
+  response = {page_count: 1, max_pages: 1000, version_id: 9};
+  documentsNode.selectedOptions = [{value: "second"}];
+  await vm.runInContext("updateVisualPages()", context);
+  assert.match(previewImage.children[0].src, /document_id=second&version=9&page=1$/);
+  previewImage.children[0].events.error();
+  assert.match(previewStatus.textContent, /Could not load the preview/);
+  documentsNode.selectedOptions = [{value: "first"}, {value: "second"}];
+  await vm.runInContext("updateVisualPages()", context);
+  assert.equal(previewImage.children.length, 0);
+  assert.match(previewStatus.textContent, /Select one/);
+
+  let resolveOld;
+  context.fetch = () => new Promise(resolve => { resolveOld = resolve; });
+  documentsNode.selectedOptions = [{value: "first"}];
+  const oldRequest = vm.runInContext("updateVisualPages()", context);
+  context.fetch = async () => ({ok: true, json: async () => response});
+  documentsNode.selectedOptions = [{value: "second"}];
+  await vm.runInContext("updateVisualPages()", context);
+  resolveOld({ok: true, json: async () => ({page_count: 2, max_pages: 1000, version_id: 7})});
+  await oldRequest;
+  assert.match(previewImage.children[0].src, /document_id=second&version=9&page=1$/);
+
+  context.fetch = async () => ({ok: false, json: async () => ({error: "Unsupported document."})});
+  documentsNode.selectedOptions = [{value: "unsupported"}];
+  await vm.runInContext("updateVisualPages()", context);
+  assert.equal(previewStatus.textContent, "Unsupported document.");
+  assert.equal(previewImage.children.length, 0);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, "-e", script], input=PAGE, capture_output=True,
+        text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_processing_buttons_choose_repository_or_selection():
+    script = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+let html = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", chunk => html += chunk);
+process.stdin.on("end", () => {
+  const start = html.indexOf("  const processAll = event.submitter");
+  const end = html.indexOf('  if (["summarize", "compare", "prepare"].includes(payload.action))', start);
+  assert.ok(start >= 0 && end > start);
+  for (const kind of ["repository", "selected", "run"]) {
+    const processAllButton = {};
+    const processSelectedButton = {};
+    const nodes = {
+      "#action": {value: "process_selected"}, "#model": {value: "qwen3.5:4b"},
+      "#format": {value: "prose"}, "#question": {value: ""},
+      "#include-notes": {checked: false}, "#rebuild-index": {checked: false}
+    };
+    const context = vm.createContext({
+      event: {submitter: kind === "repository" ? processAllButton : kind === "selected" ? processSelectedButton : {}},
+      processAllButton, processSelectedButton, currentPage: "processing", actionNode: nodes["#action"],
+      documentsNode: {selectedOptions: kind === "repository" ? [] : [{value: "document"}]},
+      document: {querySelector: selector => nodes[selector]},
+      logPromptsNode: {checked: false}, bulkBudgetNode: {value: "600"}, statusNode: {textContent: ""}
+    });
+    const payload = vm.runInContext("(function() {" + html.slice(start, end) + "; return payload; })()", context);
+    assert.ok(payload, kind + " must submit rather than reject an empty repository selection");
+    assert.equal(payload.action, kind === "repository" ? "process_all" : "process_selected");
+    assert.equal(payload.document_ids.length, kind === "repository" ? 0 : 1);
+    assert.equal(payload.include_notes, false);
+  }
+});
+"""
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run([node, "-e", script], input=PAGE, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
 def test_visual_page_count_endpoint_uses_stored_pdf_and_reports_errors(tmp_path, monkeypatch):
     source = tmp_path / "pages.pdf"
     with Image.new("RGB", (20, 20), "white") as first, Image.new("RGB", (20, 20), "black") as second:
@@ -881,6 +1513,8 @@ def test_visual_page_count_endpoint_uses_stored_pdf_and_reports_errors(tmp_path,
     identifier = library.ingest(source)
     source.write_bytes(b"changed")
     server = LocalHTTPServer(0, DocumentWebApp(library))
+    version_id = library.snapshots([identifier])[0].version_id
+    server.app.processing.save_page(version_id, 1, b"partially prepared")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -888,7 +1522,16 @@ def test_visual_page_count_endpoint_uses_stored_pdf_and_reports_errors(tmp_path,
         connection.request("GET", f"/api/visual-pages?document_id={identifier}")
         response = connection.getresponse()
         assert response.status == 200
-        assert json.loads(response.read()) == {"page_count": 2, "max_pages": 1000}
+        assert json.loads(response.read()) == {
+            "page_count": 2, "max_pages": 1000,
+            "version_id": library.snapshots([identifier])[0].version_id,
+        }
+        server.app.processing.set_page_count(version_id, 2)
+        monkeypatch.setattr(document_web, "page_count", Mock(side_effect=AssertionError("use saved full count")))
+        connection.request("GET", f"/api/visual-pages?document_id={identifier}")
+        response = connection.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())["page_count"] == 2
         connection.request("GET", "/api/visual-pages?document_id=missing")
         response = connection.getresponse()
         assert response.status == 400
@@ -1081,6 +1724,11 @@ def test_progress_is_scoped_to_active_request(web_context):
     original_execute = app.execute
 
     def execute(payload):
+        for number in range(25):
+            report_progress(f"step {number}")
+        report_progress("planning; active model=test-model")
+        report_progress("retrieving evidence")
+        report_progress("synthesis reduce_1: 2/8 batches; 3 model calls; 1 checkpoints reused")
         report_progress("synthesis reduce_1: 2/8 batches; 3 model calls; 1 checkpoints reused")
         started.set()
         assert release.wait(5)
@@ -1102,7 +1750,15 @@ def test_progress_is_scoped_to_active_request(web_context):
         control.request("GET", f"/api/progress?request_id={request_id}")
         response = control.getresponse()
         assert response.status == 200
-        assert "reduce_1: 2/8" in json.loads(response.read())["progress"]
+        progress = json.loads(response.read())
+        assert "reduce_1: 2/8" in progress["progress"]
+        assert len(progress["history"]) == 20
+        assert progress["history"][0] == "step 8"
+        assert progress["history"][-3:] == [
+            "planning; active model=test-model", "retrieving evidence",
+            "synthesis reduce_1: 2/8 batches; 3 model calls; 1 checkpoints reused",
+        ]
+        assert isinstance(progress["elapsed_seconds"], int) and progress["elapsed_seconds"] >= 0
         control.request("GET", f"/api/progress?request_id={uuid4()}")
         response = control.getresponse()
         assert response.status == 404
@@ -1121,6 +1777,45 @@ def test_progress_is_scoped_to_active_request(web_context):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
+def test_activity_steps_describe_observed_progress_without_claiming_success():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const page = require("node:fs").readFileSync(0, "utf8");
+const helpers = page.slice(page.indexOf("function progressDescription("),
+                           page.indexOf("function finishTracking("));
+const activitySteps = {
+  items: [], hidden: true,
+  replaceChildren() { this.items = []; },
+  append(item) { this.items.push(item.textContent); },
+};
+const document = {createElement: () => ({textContent: ""})};
+const context = vm.createContext({document, activitySteps});
+vm.runInContext(helpers, context);
+assert.match(vm.runInContext(`progressDescription(
+  "answer: batch 1, request 2, attempt 2/2; active model=qwen3.5:4b")`, context),
+  /Retrying the answer \(batch 1; attempt 2 of 2\)/);
+assert.match(vm.runInContext(`progressDescription(
+  "synthesis input: 2/8 batches; 3 model calls; 1 checkpoints reused")`, context),
+  /Processing document batches: 2 of 8/);
+vm.runInContext(`showActivitySteps(["planning; active model=test", "retrieving evidence",
+  "Focused answer: retrying after incomplete response", "answer: batch 1, request 2, attempt 2/2; active model=qwen"], true)`, context);
+assert.equal(activitySteps.items.length, 3);
+assert.match(activitySteps.items[2], /retrying after incomplete response/);
+assert.ok(activitySteps.items.every(item => item.startsWith("Earlier:")));
+vm.runInContext(`showActivitySteps(["retrieving evidence"], false)`, context);
+assert.equal(activitySteps.items[0], "Last update: retrieving evidence");
+"""
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, "-e", script], input=PAGE, capture_output=True,
+        text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed for browser JavaScript tests")
@@ -1143,6 +1838,8 @@ const storage = {
 };
 let active = true;
 let cancelled = null;
+let now = 0;
+let optionsRefreshes = 0;
 const fetch = async (url, options) => {
   if (url === "/api/cancel") {
     cancelled = JSON.parse(options.body).request_id;
@@ -1150,7 +1847,9 @@ const fetch = async (url, options) => {
     return {ok: true, json: async () => ({status: "cancellation_requested"})};
   }
   return active
-    ? {ok: true, status: 200, json: async () => ({progress: "working"})}
+    ? {ok: true, status: 200, json: async () => ({
+        progress: "working", history: ["Starting request...", "working"], elapsed_seconds: 3,
+      })}
     : {ok: false, status: 404};
 };
 function browser() {
@@ -1158,14 +1857,23 @@ function browser() {
     disabled: true,
     addEventListener: (_, callback) => { cancelButton.click = callback; },
   };
+  const guidedControls = [{disabled: false}, {disabled: false}];
   const context = vm.createContext({
     sessionStorage: storage, fetch, cancelButton,
+    document: {createElement: () => ({textContent: ""}), querySelectorAll: () => guidedControls},
+    guidedControls,
+    activitySpinner: {hidden: true}, activityTitle: {hidden: true, textContent: ""},
+    activityElapsed: {hidden: true, textContent: ""},
+    activitySteps: {hidden: true, replaceChildren() {}, append() {}},
     submitButton: {disabled: false}, processAllButton: {disabled: false},
     processSelectedButton: {disabled: false}, resetButton: {disabled: false},
     addFolderButton: {disabled: false}, browseFolderButton: {disabled: false}, removeFolderButton: {disabled: false},
-    refreshFoldersButton: {disabled: false}, importFileButton: {disabled: false}, loadOptions: async () => {},
+    refreshFoldersButton: {disabled: false}, importFileButton: {disabled: false},
+    loadOptions: async () => { optionsRefreshes++; },
+    renderQueryReadiness() {},
     statusNode: {textContent: ""},
-    setInterval: () => 1, clearInterval: () => {}, encodeURIComponent,
+    performance: {now: () => now},
+    setInterval: callback => { context.tick = callback; return 1; }, clearInterval: () => {}, encodeURIComponent,
   });
   vm.runInContext(tracking + cancellation, context);
   return context;
@@ -1173,9 +1881,17 @@ function browser() {
 (async () => {
   const original = browser();
   vm.runInContext('startTracking({id:"original-id", cancelling:false, detached:true})', original);
+  assert.ok(original.guidedControls.every(button => button.disabled));
+  assert.equal(original.activityElapsed.textContent, "Elapsed: checking...");
+  assert.equal(original.activityElapsed.hidden, false);
   await vm.runInContext("pollProgress(activeRequest)", original);
-  assert.match(original.statusNode.textContent, /Reconnected/);
+  assert.match(original.activityTitle.textContent, /Reconnected/);
+  assert.equal(original.activitySpinner.hidden, false);
+  assert.equal(original.activityElapsed.textContent, "Elapsed: 0m 3s");
   assert.equal(original.cancelButton.disabled, false);
+  now = 2000;
+  original.tick();
+  assert.equal(original.activityElapsed.textContent, "Elapsed: 0m 5s");
 
   const reloaded = browser();
   vm.runInContext(restore, reloaded);
@@ -1186,14 +1902,33 @@ function browser() {
   await vm.runInContext("pollProgress(activeRequest)", reloaded);
   assert.equal(reloaded.submitButton.disabled, false);
   assert.equal(reloaded.cancelButton.disabled, true);
+  assert.equal(reloaded.activitySpinner.hidden, true);
+  assert.equal(reloaded.activityElapsed.hidden, true);
   assert.equal(values.size, 0);
   assert.match(reloaded.statusNode.textContent, /no longer active/);
 
+  now = 0;
   const pending = browser();
-  vm.runInContext('startTracking({id:"pending-id", cancelling:false, detached:false})', pending);
+  vm.runInContext('startTracking({id:"pending-id", cancelling:false, detached:false, isProcessing:true})', pending);
+  assert.equal(pending.activityElapsed.textContent, "Elapsed: 0m 0s");
+  assert.equal(pending.activityElapsed.hidden, false);
+  now = 65000;
+  pending.tick();
+  assert.equal(pending.activityElapsed.textContent, "Elapsed: 1m 5s");
+  active = true;
+  const beforeRefresh = optionsRefreshes;
   await vm.runInContext("pollProgress(activeRequest)", pending);
+  assert.ok(optionsRefreshes > beforeRefresh, "processing progress must refresh document badges and the archive summary");
+  assert.equal(pending.activityElapsed.textContent, "Elapsed: 1m 5s");
+  vm.runInContext("activeRequest.cancelling = true", pending);
+  now = 67000;
+  await vm.runInContext("pollProgress(activeRequest)", pending);
+  assert.equal(pending.activityElapsed.textContent, "Elapsed: 1m 7s");
   assert.equal(pending.cancelButton.disabled, false);
   assert.equal(values.get("archive-it-active-request"), "pending-id");
+  vm.runInContext("finishTracking(activeRequest)", pending);
+  assert.ok(pending.guidedControls.every(button => !button.disabled));
+  assert.equal(pending.activityElapsed.hidden, true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     node = shutil.which("node")
@@ -1224,6 +1959,10 @@ def test_http_cancel_interrupts_visual_model_and_releases_query(tmp_path, monkey
     monkeypatch.setattr(document_vision, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(document_vision_benchmark, "qualified_model", lambda _: ("gemma3:4b", 7))
     server = LocalHTTPServer(0, DocumentWebApp(library))
+    version_id = library.snapshots([identifier])[0].version_id
+    server.app.processing.publish(identifier, version_id, index_profile(document_web.EMBEDDING_MODEL), None, [],
+                                  visual_ready=True)
+    server.app.processing.save_page(version_id, 1, source.read_bytes())
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     address = f"http://127.0.0.1:{server.server_port}"

@@ -398,15 +398,36 @@ cited source-excerpt behavior described below.
 ```
 
 The browser UI uses the same local catalogue, retrieval, planning, and synthesis
-services. The sidebar separates Library (Documents, Import, Processing) from
-Ask (Ask & search, Summarize & compare, Visual review). Select documents using
-the checkboxes in Documents; that selection is shared across workspaces. The
-action, answer model, and output format are dropdowns, while each query remains
-free text. Advanced settings appear under **Advanced options**. Dropdown
-choices have tooltips, and the selected action, answer model, and format also
-show their descriptions below the controls. Each new request clears the previous
+services. Overview presents optional **Add → Prepare → Ask & verify** shortcuts.
+The sidebar separates Library (Documents, secondary Preparation & activity) from
+Ask (Ask documents, Summarize & compare), with Settings below. Select documents using
+the checkboxes in Documents, or use **Select all** and **Deselect all**. Queued and
+failed documents can be selected for Processing; queries require ready versions.
+The selection is shared across workspaces. The
+action is presented as mode buttons, with free-text questions and example prompts.
+Use the scope dialog to explicitly apply document selection. Output format and
+technical query settings are advanced options; model defaults live in Settings.
+Document search and readiness filters do not alter selection.
+Each new request clears the previous
 displayed response; the question session remains open. The latest result and
 the progress and cancellation controls remain visible across sections.
+Results are displayed in their appropriate workspace; readiness summaries appear
+on Overview and Documents. Sources expose filename, version, location, and excerpt
+through `source_links`, retaining the legacy `evidence` strings. The `answer` field
+provides prose without terminal-format evidence metadata; `formatted` remains
+available for existing clients and advanced output formats. Search shows source
+excerpts directly. PDF/image source
+buttons open the original-page viewer without modifying query scope, and reject a
+changed version or out-of-range cited page.
+While a request is active, the activity panel shows an indicator, elapsed time,
+the current reported step, and up to four earlier updates. The elapsed timer starts
+immediately and continues while cancellation is pending; after a reconnect it
+resumes once the server reports the running request's elapsed time. These are actual
+events, not a percentage or an estimated time to completion; earlier updates do
+not imply those stages succeeded. A retry is reported when an incomplete or
+invalid model response is retried. Visual review reports the page being rendered
+or reviewed. The server retains the latest 20 distinct updates only while the
+request is active, so a reconnecting tab can recover recent progress.
 
 Experimental **Prepare notes** extracts quote-backed candidate facts from up to
 four selected documents using the selected local model. The action has a time
@@ -414,36 +435,93 @@ budget and can reuse validated preparation checkpoints. Notes and embeddings are
 published only after all batches complete and the current document version is
 rechecked. The stored profile includes generation and embedding model digests.
 Changing the document, model settings, or installed model invalidates reuse.
-Index documents separately first. For **Ask a question**, the opt-in **Use
+Use the full Processing workflow to publish readiness before queries. The
+individual **Index selected documents** and **Prepare notes** actions remain
+maintenance steps; they do not publish readiness by themselves. For **Ask a question**, the opt-in **Use
 prepared notes** selects candidate original passages alongside the normal hybrid
-search; the existing focused-answer validation and extraction warnings still
+search using the saved preparation-model profile, independently of the answer
+model; the existing focused-answer validation and extraction warnings still
 apply. The answer is non-exhaustive: exact quotes establish provenance, not
 semantic correctness or complete coverage. This option rejects unsupported
 intents and the medical model and does not replace thorough synthesis.
 
-On macOS, **Browse folders** opens a native folder chooser and fills the folder
-path; choose **Save folder** to add it. macOS may request Automation permission.
-The browser can also import an absolute local file path or save absolute local folder
-paths and refresh their immediate files using the same ingestion and versioning
-logic as the command line. Individually imported files must be imported again
-to refresh them unless their parent folder is saved.
+On macOS, **Choose files** opens a native multi-file chooser; **Choose a folder**
+opens a native folder chooser, saves the selection, then discovers its files.
+macOS may request Automation permission. File selection accepts at most 100
+files, reports individual queue failures explicitly, and never parses files.
+Cancellation adds nothing. Manual path entry and folder management remain under
+Advanced.
+The browser can also queue an absolute local file path or save absolute local
+folder paths and discover their immediate files. Import and discovery record
+file size/modification-time stamps without extraction. Processing invokes the
+existing content-hash/version-aware ingestion to extract or reuse content.
+Individually imported files are refreshed during selected or repository processing.
 Subfolders are not scanned, and removing a folder does not delete its files or
 catalogue entries. The status list shows saved current-version indexes and
-notes for the selected model; the actual processing operation checks whether
+notes for the saved preparation model; the actual processing operation checks whether
 they are compatible and valid. It does not detect file changes between refreshes.
 
-The browser's **Index and prepare all documents** button first refreshes saved
-folders, then operates on the whole catalogue, regardless of selection. A
-missing file, inaccessible folder, or failed extraction is reported and the
-affected prior version is not processed in that run. **Index and prepare
-selected documents** refreshes selected sources in saved folders and retries
-only that selection. Each action processes current extracted versions
-separately, reusing valid indexes and notes for the selected answer model and
-running only missing stages. Its 30–7,200 second preparation budget applies per
-document; indexing is separate. Unavailable documents and per-document failures
-are reported, and failures do not stop the rest. A rerun reuses completed work.
-Cancellation stops the batch at the next safe point without discarding previously
-published indexes or notes. The medical model is not supported.
+The browser's **Prepare entire library** button first discovers saved-folder files,
+then prepares the entire catalogue. **Prepare selected documents** prepares only
+the selection, including files outside saved folders. Each document goes through
+extraction/OCR, indexing, page-image preparation for PDF/images, optional notes,
+and publication. Completed page images and note checkpoints survive cancellation;
+unchanged content reuses extraction and compatible indexes/notes. Its 30–7,200
+second note-preparation budget applies per document, not to OCR/rendering/indexing.
+Failures are recorded per document and do not stop the rest. Medical models may
+be explicitly selected for text answers but cannot generate or use prepared
+notes. Preparation has its own non-medical model default.
+
+`document_processing.py` stores durable stage state, per-version readiness
+publications tied to the embedding/index profile, page counts, and PNG previews.
+Readiness distinguishes text and visual capabilities. Notes are optional:
+failure yields **Ready with limitations** when mandatory preparation succeeded.
+An image without OCR text may support visual review only. Browser ingestion explicitly
+allows validated PDF/images without extracted text under a distinct extractor
+profile; CLI ingestion retains its default no-text rejection.
+Interrupted jobs return to **Awaiting processing** when the web app starts. A changed discovered source
+is **Update pending**; previous originals/publications are retained but are not
+silently used for new queries. No background file watcher is installed.
+
+The always-visible **Archive readiness** summary counts catalogue states and
+text/visual capabilities. Document and Processing rows use labeled status badges
+with check, warning, refresh, hourglass, and failure icons; processing animation
+respects reduced-motion preferences. Active processing/reconnected requests refresh
+saved status along with progress. Stale options responses cannot overwrite a newer
+refresh.
+`web_processing.completed_at` records the last successful publication in UTC and
+is displayed in the browser's local time. It survives restarts, pending updates,
+index invalidation, and interruption. The nullable column is migrated on startup;
+legacy completion times remain unknown, and no readiness expiration is introduced.
+
+Browser questions are gated before session/model execution. Unready selections
+receive HTTP 409 with `outcome=needs_processing`, per-document details, and
+`next_action=processing`. UI controls allow opening Processing, explicitly
+restricting the current selection to ready documents, or switching a supported
+image to Visual review. Queries do not invoke ingestion, OCR, indexing, or
+general note preparation. Web visual questions load cached page images instead
+of rendering original PDFs. Manual page preview remains available independently
+and may render a not-yet-prepared page. Completed answers include document-version
+coverage and are rejected if versions changed during execution.
+
+**Rebuild the search index** explicitly invalidates all web readiness publications
+before rebuilding. Reprocess all affected documents to restore readiness; there
+is no automatic query-time repair. **Settings → Local AI settings** saves answer
+and preparation defaults in the catalogue's `web_model_settings` table. Browser
+actions send `model=auto`; the server resolves preparation to `qwen3.5:4b` and
+answers/synthesis to `deepseek-r1:8b` by default. Planning remains `qwen3.5:4b`
+and embeddings remain `nomic-embed-text`. Explicit model names in existing API
+requests retain their previous behavior. Automatic actions check required local
+models and report setup errors without downloading or substituting models.
+Processing checks model dependencies only for text-capable documents; optional
+note-model failures publish limitations rather than discarding indexed text.
+**Check installed models** in Settings reports local
+availability for planning/preparation (`qwen3.5:4b`), embeddings
+(`nomic-embed-text`), general text answers, medical opt-in, and vision candidates.
+OCR is Tesseract-based; arithmetic uses code. **Qualify installed vision models**
+runs the existing synthetic benchmark from the UI. No model is downloaded or
+specialized medical model selected automatically. Installation is not evidence
+of suitability for arbitrary documents.
 
 To run the synthetic held-out check against an installed model:
 
@@ -486,6 +564,15 @@ source paths. Index documents before searching or asking. The web server binds o
 access endpoint.
 
 ### Visual review
+
+Select one PDF or single-frame image and open **Visual review** to preview its
+stored original immediately, without a qualified model or a review request.
+The preview loads one page at a time; its page controls do not change the pages
+selected for model review. Preview errors are shown in the page preview area.
+Select the image to open a resizable panel that fits the whole page. Navigate
+pages within the panel, zoom with the buttons, and pan by dragging, scrolling, or
+using the pan buttons; close the panel with **Close** or Escape. Each new page
+returns to fit-to-panel zoom. Resize using the corner or the size buttons.
 
 Install one or more local models with `ollama pull gemma3:4b`,
 `ollama pull qwen3.5:4b`, or `ollama pull qwen3-vl:8b-instruct`, and run

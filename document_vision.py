@@ -20,6 +20,7 @@ from chatbot_tech_doc import OLLAMA_BASE_URL
 from document_cancellation import await_cancellable, check_cancelled
 from document_library import DocumentLibrary, DocumentQueryError, IMAGE_FORMATS, MAX_PAGES
 from document_ocr import MAX_PIXELS, MAX_SOURCE_PIXELS
+from document_progress import report_progress
 
 VISION_MODEL = "gemma3:4b"
 MAX_VISION_PAGES = MAX_PAGES
@@ -193,25 +194,42 @@ async def review_images(
     return results
 
 
-def visual_review(library: DocumentLibrary, document_id: str, question: str, pages: list[int]) -> dict:
+def visual_review(library: DocumentLibrary, document_id: str, question: str, pages: list[int],
+                  *, prepared_only: bool = False) -> dict:
+    from document_processing import ProcessingStore
     from document_vision_benchmark import qualified_model
 
-    model, score = qualified_model(library)
+    try:
+        model, score = qualified_model(library)
+    except DocumentQueryError as error:
+        if not prepared_only:
+            raise
+        raise DocumentQueryError(
+            "Visual review needs an unchanged qualified local model. Open Processing, "
+            "check installed models, and choose Qualify installed vision models."
+        ) from error
     version_id, suffix, data = stored_original(library, document_id)
     if (not isinstance(pages, list) or not 1 <= len(pages) <= MAX_VISION_PAGES
             or any(type(page) is not int or page < 1 for page in pages)
             or len(set(pages)) != len(pages)):
         raise DocumentQueryError(f"Select 1 to {MAX_VISION_PAGES} distinct positive page numbers.")
-    if max(pages) > page_count(data, suffix):
+    prepared = ProcessingStore(library) if prepared_only else None
+    available_pages = prepared.pages(version_id) if prepared is not None else None
+    if available_pages is not None and not set(pages) <= available_pages:
+        raise DocumentQueryError("Selected page images are not prepared. Open Processing, then retry.")
+    if available_pages is None and max(pages) > page_count(data, suffix):
         raise DocumentQueryError("A selected page is outside the document.")
     LOGGER.info("Visual review started pages=%d model=%s", len(pages), model)
     results = []
     previews = []
-    for page in pages:
+    for position, page in enumerate(pages, 1):
         check_cancelled()
         try:
-            image = render_pages(data, suffix, [page])[0]
+            report_progress(f"Loading page {page} ({position}/{len(pages)})" if prepared is not None else
+                            f"Rendering page {page} ({position}/{len(pages)})")
+            image = prepared.page(version_id, page) if prepared is not None else render_pages(data, suffix, [page])[0]
             check_cancelled()
+            report_progress(f"Reviewing page {page} ({position}/{len(pages)})")
             result = asyncio.run(review_images(question, [image], model))[0]
         except DocumentQueryError as error:
             raise DocumentQueryError(f"Page {page}: {error}") from error

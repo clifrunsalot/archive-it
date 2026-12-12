@@ -139,7 +139,7 @@ def repeated_lines_across_pages(segments: list[Segment]) -> bool:
     return False
 
 
-def extract_document(data: bytes, suffix: str) -> Extraction:
+def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = False) -> Extraction:
     segments: list[Segment] = []
     issues: list[str] = []
     total_chars = 0
@@ -274,7 +274,9 @@ def extract_document(data: bytes, suffix: str) -> Extraction:
     else:
         raise ExtractionError("unsupported_format")
     if not segments:
-        raise ExtractionError("no_extractable_text_ocr_or_review_required")
+        if not allow_visual_only or (suffix != ".pdf" and suffix not in IMAGE_FORMATS):
+            raise ExtractionError("no_extractable_text_ocr_or_review_required")
+        issues.append("no_extractable_text_visual_review_only")
     if ocr_used:
         issues.append("ocr_text_requires_review")
     status = "partial" if any("no_extractable_text" in issue or issue == "images_not_extracted"
@@ -283,7 +285,7 @@ def extract_document(data: bytes, suffix: str) -> Extraction:
     return Extraction(segments, issues, status, ocr_used)
 
 
-def safely_extract(data: bytes, suffix: str) -> Extraction:
+def safely_extract(data: bytes, suffix: str, *, allow_visual_only: bool = False) -> Extraction:
     # Library parser warnings may quote document text. Count them, never log them.
     parser_logger = logging.getLogger("pypdf")
     counter = ParserWarnings()
@@ -294,7 +296,8 @@ def safely_extract(data: bytes, suffix: str) -> Extraction:
     LOGGER.debug("Document extraction started")
     try:
         with warnings.catch_warnings(record=True) as caught:
-            result = extract_document(data, suffix)
+            result = (extract_document(data, suffix, allow_visual_only=True) if allow_visual_only
+                      else extract_document(data, suffix))
         result.issues.extend(code for code in counter.counts if code not in result.issues)
         if caught and "parser_diagnostics_require_review" not in result.issues:
             result.issues.append("parser_diagnostics_require_review")
@@ -348,7 +351,7 @@ class DocumentLibrary:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
-    def ingest(self, path: Path) -> str:
+    def ingest(self, path: Path, *, allow_visual_only: bool = False) -> str:
         started = perf_counter()
         source = path.resolve()
         document_id = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
@@ -367,6 +370,9 @@ class DocumentLibrary:
                 raise ExtractionError("file_size_limit")
             fingerprint = hashlib.sha256(data).hexdigest()
             extractor = extractor_version(suffix)
+            visual_only = allow_visual_only and (suffix == ".pdf" or suffix in IMAGE_FORMATS)
+            if visual_only:
+                extractor += ":visual-only-enabled"
             with closing(self.connect()) as connection, connection:
                 existing = connection.execute(
                     "SELECT id FROM versions WHERE document_id=? AND sha256=? AND extractor=?",
@@ -382,7 +388,8 @@ class DocumentLibrary:
                     LOGGER.debug("Document ingestion finished document_id=%s elapsed_ms=%.2f",
                                  document_id, (perf_counter() - started) * 1000)
                     return document_id
-            extraction = safely_extract(data, suffix)
+            extraction = (safely_extract(data, suffix, allow_visual_only=True) if visual_only
+                          else safely_extract(data, suffix))
         except (ExtractionError, LocalExtractionError, OSError, PyPdfError, zipfile.BadZipFile,
                 XMLSyntaxError, InvalidXmlError, KeyError, ValueError) as error:
             reason = str(error) if isinstance(error, (ExtractionError, LocalExtractionError)) \

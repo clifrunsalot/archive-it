@@ -213,6 +213,7 @@ def test_extractor_v3_reprocesses_unchanged_docx_for_header_footer_support(tmp_p
 
 
 
+@pytest.mark.parametrize("allow_visual_only", [False, True])
 @pytest.mark.parametrize("data,suffix,reason", [
     (b"\xff", ".txt", "invalid_utf8"),
     (b"\x00", ".txt", "binary_text"),
@@ -220,9 +221,9 @@ def test_extractor_v3_reprocesses_unchanged_docx_for_header_footer_support(tmp_p
     (b"fake pdf", ".pdf", "invalid_pdf_signature"),
     (b"text", ".doc", "unsupported_format"),
 ])
-def test_rejected_inputs(data, suffix, reason):
+def test_rejected_inputs(data, suffix, reason, allow_visual_only):
     with pytest.raises(library.ExtractionError, match=reason):
-        library.extract_document(data, suffix)
+        library.extract_document(data, suffix, allow_visual_only=allow_visual_only)
 
 
 def test_empty_pdf_requires_ocr_or_review():

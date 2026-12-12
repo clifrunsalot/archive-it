@@ -381,6 +381,7 @@ def generate(
                 LOGGER.warning("%s request deadline reached stage=%s batch=%s attempt=%d",
                                operation, stage, batch, attempt)
                 if attempt == 1 and not deadline_fallback_used and truncation_fallback_model is not None:
+                    report_progress(f"{operation}: retrying after model request deadline")
                     model = truncation_fallback_model
                     deadline_fallback_used = True
                     stats["fallback_used"] = 1
@@ -455,6 +456,10 @@ def generate(
                     f"{operation} validation failed stage={stage} batch={batch} "
                     f"reason={error} after one corrective retry. No completed result published."
                 ) from error
+            report_progress(
+                f"{operation}: retrying after "
+                f"{'incomplete response' if str(error) == 'truncated_output' else 'response validation'}"
+            )
             if str(error) == "truncated_output" and truncation_fallback_model is not None:
                 model = truncation_fallback_model
                 stats["fallback_used"] = 1

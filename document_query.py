@@ -247,6 +247,7 @@ class QuerySession:
         self.search = search
         self.planner = planner
         self.model = model
+        self.prepared_note_model = model
         self.enumeration_model = (
             model if is_medical_model(model) else
             enumeration_model if enumeration_model is not None else model
@@ -490,7 +491,7 @@ class QuerySession:
                     raise DocumentQueryError("Select documents explicitly to use prepared notes.")
                 from document_prepared import prepared_sources
                 prepared["prepared_sources"] = prepared_sources(
-                    self.search.library, self.search, self.model, answer_question, plan.document_ids,
+                    self.search.library, self.search, self.prepared_note_model, answer_question, plan.document_ids,
                 )
             try:
                 result = self.search.answer(
