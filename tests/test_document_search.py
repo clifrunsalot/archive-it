@@ -18,6 +18,7 @@ import document_library as library
 import document_search as search
 from document_cancellation import RequestCancelled, request_cancellation
 from app_logging import LOGGER, configure_logging
+from document_settings import defaults
 
 
 def findings_message(text, labels=None):
@@ -148,6 +149,28 @@ def test_short_topic_question_retrieves_noise_clause_not_generic_lease_heading(t
 
     result = engine.answer(question, RunnableLambda(answer), [identifier], limit=1)
     assert not result.coverage["insufficient_evidence"]
+
+
+def test_cost_question_matches_configured_charge_synonyms_not_generic_lease_headings(tmp_path):
+    store = library.DocumentLibrary(tmp_path / "catalogue.sqlite3")
+    path = tmp_path / "costs.txt"
+    path.write_text(
+        "RENEWAL LEASE: General lease provisions apply.\n"
+        + "Lease provisions and the lease agreement remain in effect. " * 80
+        + "\nA returned payment carries a service charge of $50.00."
+    )
+    identifier = store.ingest(path)
+    config = defaults()
+    engine = search.DocumentSearch(
+        store, ConceptEmbeddings(), "test", processing_config=config,
+    )
+    engine.index([identifier])
+
+    result = engine.search(
+        "What are the costs mentioned in the lease?", [identifier], limit=6,
+    )
+
+    assert any("$50.00" in passage["text"] for passage in result["passages"])
 
 
 def test_topic_question_ignores_query_wording_and_matches_es_plural(tmp_path):
@@ -1043,8 +1066,10 @@ def test_focused_truncation_retry_budget_is_bounded_and_model_specific(
     assert chat.call_args_list[1].kwargs["think"] is False
     expected_models = [name, "qwen3.5:4b"]
     assert [call.kwargs["model"] for call in chat.call_args_list] == expected_models
+    assert (result.coverage["model"], result.coverage["thinking"]) == ("qwen3.5:4b", "off")
     if name.startswith("deepseek"):
         assert result.coverage["answer_model_fallback"] == "qwen3.5:4b"
+        assert result.coverage["thinking_rule"].startswith("deepseek-r1:8b did not finish")
         assert "Recovery notice" in result.answer
     assert model.num_predict == 2048 and model.reasoning is True
 
@@ -1084,6 +1109,7 @@ def test_deepseek_reasoning_is_accounted_for_but_not_logged_or_published(
     with caplog.at_level("DEBUG", logger="archive_it"):
         result = engine.answer("Pets?", model, ids[:1])
     assert result.coverage["model_reasoning_responses"] == 1
+    assert (result.coverage["model"], result.coverage["thinking"]) == ("deepseek-r1:8b", "on")
     assert "SECRET" not in caplog.text and "SECRET" not in result.answer
     assert "reasoning_present=True" in caplog.text
     assert model.num_predict == 2048

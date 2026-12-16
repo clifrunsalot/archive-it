@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import io
 import json
 import threading
@@ -47,8 +46,9 @@ def test_review_uses_stored_original_and_page_provenance(image_library, monkeypa
     assert result["evidence"] == [f"Document version {version_id}, page 1"]
     assert result["coverage"]["semantic_support_verified"] is False
     assert result["coverage"]["all_extracted_text_processed"] is False
-    assert base64.b64decode(result["previews"][0]["image"]) == seen[0]
     assert "Verify the amount." in result["formatted"]
+    assert result["page_results"] == [{"page": 1, "answer": "Labor: $12.", "uncertainty": "Verify the amount."}]
+    assert "previews" not in result
 
 
 def test_version_change_during_review_fails(image_library, monkeypatch):
@@ -97,7 +97,7 @@ def test_review_processes_full_53_page_document_one_at_a_time(tmp_path, monkeypa
     assert len(seen) == 53 and len(set(seen)) == 53
     assert result["coverage"]["pages_reviewed"] == list(range(1, 54))
     assert "Page 53: Answer 53" in result["formatted"]
-    assert all(preview["url"].startswith("/api/visual-preview?") for preview in result["previews"])
+    assert [item["page"] for item in result["page_results"]] == list(range(1, 54))
 
     seen.clear()
     with pytest.raises(DocumentQueryError, match="outside"):

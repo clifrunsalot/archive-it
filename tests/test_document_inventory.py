@@ -140,7 +140,9 @@ def test_amenity_filter_keeps_ambiguous_provided_group_not_its_members(sources):
 @pytest.mark.parametrize(("overrides", "reason"), [
     ({"text": ""}, "invalid_finding_text"),
     ({"text": "Gym [1]"}, "invalid_finding_text"),
+    ({"text": "x" * 141}, "invalid_finding_text"),
     ({"conditions": "fee\nincluded"}, "invalid_finding_text"),
+    ({"conditions": "x" * 181}, "invalid_finding_text"),
     ({"conditions": "x" * 351}, "invalid_finding_text"),
     ({"assessment": "verified"}, "invalid_uncertainty"),
     ({"assessment": "ambiguous"}, "invalid_uncertainty"),

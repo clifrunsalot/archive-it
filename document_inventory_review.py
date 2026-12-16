@@ -113,15 +113,15 @@ def apply_reviews(connection: sqlite3.Connection, question: str, result: AnswerR
         candidates = [
             item for item in reviewed.items if item["document_id"] == document["document_id"]
         ]
+        name = document.get("filename") or f"document {document['document_id']}"
         if not candidates:
             message = (
-                f"No matching items were identified in the reviewed extracted text for document "
-                f"{document['document_id']}; this is not proof of absence from the original."
+                f"No matching items were identified in the reviewed extracted text for "
+                f"{name}; this is not proof of absence from the original."
             )
         elif all(item["review"]["decision"] == "rejected" for item in candidates):
             message = (
-                "All generated candidates for document "
-                f"{document['document_id']} were rejected by the reviewer; "
+                f"All generated candidates for {name} were rejected by the reviewer; "
                 "this is not proof of absence from the original."
             )
         else:

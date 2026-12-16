@@ -38,9 +38,13 @@ macOS/Linux shell.
   manifest does not remove older OpenAI or Unstructured packages.
 - The application connects to Ollama at `127.0.0.1:11434` and ignores proxy
   environment settings.
-- Source text and questions go to that local service, not a hosted model API.
+- Source text and questions go to that service. A cloud-backed model or alias
+  can relay them externally; general model restrictions are not enforced.
 - LangSmith tracing and optional Chroma telemetry are disabled.
 - Models must already be installed. The application never downloads them.
+- Archive It does not reconfigure or restart Ollama, disable its cloud features,
+  modify installed models, or install machine-wide network restrictions.
+  Existing medical-workflow verification remains unchanged.
 
 | Role | Default model | Override |
 | --- | --- | --- |
@@ -400,9 +404,27 @@ cited source-excerpt behavior described below.
 The browser UI uses the same local catalogue, retrieval, planning, and synthesis
 services. Overview presents optional **Add → Prepare → Ask & verify** shortcuts.
 The sidebar separates Library (Documents, secondary Preparation & activity) from
-Ask (Ask documents, Summarize & compare), with Settings below. Select documents using
-the checkboxes in Documents, or use **Select all** and **Deselect all**. Queued and
-failed documents can be selected for Processing; queries require ready versions.
+Ask (Ask documents, Summarize & compare), with Settings below. On wider screens
+`#sidebar-toggle` collapses it to a 64px icon rail; it starts expanded and the
+state is kept in `sessionStorage` (`archive-it-sidebar-collapsed`) for the tab.
+Collapsed navigation labels stay available to assistive technology and as tooltips.
+Documents is a sortable table (`#document-choices` tbody) with Select, File,
+Status, Format, Date Processed, Issues, and Retry columns. It defaults to File
+ascending using numeric, case-insensitive collation; selecting a header toggles
+direction, updates `aria-sort`, and keeps unknown dates last. Status and Format
+cells are icon-only, with accessible text, and `renderDocumentLegend()`
+builds the legend from the same `documentStatuses` and `documentFormats`
+definitions. Status icons show their label in a CSS hover tooltip driven by
+`data-tooltip` (no native `title`, which some embedded browsers delay or omit);
+the tooltip text uses empty alternative text so screen readers don't repeat the
+visually hidden label. Format icons use the same `data-tooltip` style. Issues contains the
+processing error, limitations, current step, and
+ready capabilities; multi-issue disclosures stay open across progress refreshes.
+Retry is shown only for `failed`, `awaiting_processing`, and `update_pending`
+rows; it selects that document and submits **Prepare selected documents**. Select
+documents using the checkboxes in Documents, or use **Select all** and
+**Deselect all**. Queued and failed documents can be selected for Processing;
+queries require ready versions.
 The selection is shared across workspaces. The
 action is presented as mode buttons, with free-text questions and example prompts.
 Use the scope dialog to explicitly apply document selection. Output format and
@@ -416,9 +438,39 @@ on Overview and Documents. Sources expose filename, version, location, and excer
 through `source_links`, retaining the legacy `evidence` strings. The `answer` field
 provides prose without terminal-format evidence metadata; `formatted` remains
 available for existing clients and advanced output formats. Search shows source
-excerpts directly. PDF/image source
-buttons open the original-page viewer without modifying query scope, and reject a
-changed version or out-of-range cited page.
+excerpts directly, one per passage, each with its own page button. For other
+actions, `renderSourceLinks()` groups `source_links` by document: a previewable
+PDF/image gets one **Open document viewer** button that calls
+`openOriginalSource(id, firstCitedPage, version, notes)`, and the viewer's
+`renderViewerCitations()` shows the notes for the current page plus the pages
+that have notes. `notes` is `{kind, pages, items}`: `kind: "citations"` lists
+`[label]` excerpts; `kind: "review"` (from `renderReviewedPages()` for visual
+review, using the response's `page_results`) lists each page's model reading and
+uncertainty. Visual review results therefore show one viewer button instead of
+inline page images or per-page evidence lines.
+Non-previewable documents get one expandable excerpt list.
+Viewer toolbar buttons are inline SVG icons; each keeps an `aria-label` and a
+matching `data-tooltip` that also appears on keyboard focus
+(`data-tooltip-align` and `data-tooltip-position` keep edge tooltips inside the
+dialog).
+All UI buttons share the inline SVG sprite in `document_web_icons.py`. Static
+markup uses `{{icon:NAME}}` tokens expanded by `render_icons()` when `PAGE` and
+`LOGIN_PAGE` are built (an unknown name raises `KeyError`); scripts use
+`iconNode()`, `setButtonIcon()`, `addIconButton()`, and `accessButton()`. Buttons
+with a standard icon are icon-only (`.icon-button`) and must carry a matching
+`aria-label` and `data-tooltip`; navigation, mode tabs, the `#submit` button
+(labelled per mode by `updateActionPresentation()`), and domain-specific actions
+keep a visible label beside the icon. In `#question`, a `keydown` handler sends
+Enter (without Shift and outside IME composition) through
+`form.requestSubmit(submitButton)` so the submit handler sees the same
+`event.submitter`; when `#submit` is disabled it copies the readiness message to
+the status line instead. Disabled buttons with tooltips use
+muted colours rather than opacity, so their tooltips stay readable. The icon
+audit in `tests/test_document_web.py` checks the static `PAGE` and `LOGIN_PAGE`
+markup: every referenced icon must exist, and icon-only buttons need a tooltip
+matching their `aria-label`. Script-built buttons get both from the helpers above.
+Source buttons open the original-page viewer without modifying query scope, and
+reject a changed version or out-of-range cited page.
 While a request is active, the activity panel shows an indicator, elapsed time,
 the current reported step, and up to four earlier updates. The elapsed timer starts
 immediately and continues while cancellation is pending; after a reconnect it
@@ -437,13 +489,14 @@ rechecked. The stored profile includes generation and embedding model digests.
 Changing the document, model settings, or installed model invalidates reuse.
 Use the full Processing workflow to publish readiness before queries. The
 individual **Index selected documents** and **Prepare notes** actions remain
-maintenance steps; they do not publish readiness by themselves. For **Ask a question**, the opt-in **Use
-prepared notes** selects candidate original passages alongside the normal hybrid
-search using the saved preparation-model profile, independently of the answer
-model; the existing focused-answer validation and extraction warnings still
-apply. The answer is non-exhaustive: exact quotes establish provenance, not
-semantic correctness or complete coverage. This option rejects unsupported
-intents and the medical model and does not replace thorough synthesis.
+maintenance steps; they do not publish readiness by themselves. For **Ask a question**, **Use prepared notes** is offered only when all selected
+documents have saved notes for the configured preparation model, and is enabled
+by default when available. It selects candidate original passages alongside
+normal hybrid search; preparation and answer models are independent. If the
+stored notes are stale, the request falls back to focused search and reports
+that fallback. Exact quotes establish provenance, not semantic correctness or
+complete coverage. Broad inventory requests use full-document review instead;
+prepared notes do not replace that review or establish exhaustive results.
 
 On macOS, **Choose files** opens a native multi-file chooser; **Choose a folder**
 opens a native folder chooser, saves the selection, then discovers its files.
@@ -484,8 +537,9 @@ is **Update pending**; previous originals/publications are retained but are not
 silently used for new queries. No background file watcher is installed.
 
 The always-visible **Archive readiness** summary counts catalogue states and
-text/visual capabilities. Document and Processing rows use labeled status badges
-with check, warning, refresh, hourglass, and failure icons; processing animation
+text/visual capabilities. Status icons are check, warning, refresh (processing),
+pencil (update found), hourglass, and failure. Document table cells show them
+icon-only with a legend; Processing rows use labeled badges. Processing animation
 respects reduced-motion preferences. Active processing/reconnected requests refresh
 saved status along with progress. Stale options responses cannot overwrite a newer
 refresh.
@@ -506,12 +560,13 @@ coverage and are rejected if versions changed during execution.
 
 **Rebuild the search index** explicitly invalidates all web readiness publications
 before rebuilding. Reprocess all affected documents to restore readiness; there
-is no automatic query-time repair. **Settings → Local AI settings** saves answer
-and preparation defaults in the catalogue's `web_model_settings` table. Browser
-actions send `model=auto`; the server resolves preparation to `qwen3.5:4b` and
-answers/synthesis to `deepseek-r1:8b` by default. Planning remains `qwen3.5:4b`
-and embeddings remain `nomic-embed-text`. Explicit model names in existing API
-requests retain their previous behavior. Automatic actions check required local
+is no automatic query-time repair. **Settings → Processing & AI profiles** persists
+validated JSON in `processing_configuration`, using optimistic revision checks.
+`document_processing_profiles` stores explicit overrides; otherwise configurable
+filename keywords suggest a profile. Existing model/index defaults are migrated;
+new archives use non-thinking `qwen3.5:4b` and `nomic-embed-text`.
+Browser actions send `model=auto` and resolve task-specific settings. CLI defaults
+are unchanged. Automatic actions check required local
 models and report setup errors without downloading or substituting models.
 Processing checks model dependencies only for text-capable documents; optional
 note-model failures publish limitations rather than discarding indexed text.
@@ -519,9 +574,46 @@ note-model failures publish limitations rather than discarding indexed text.
 availability for planning/preparation (`qwen3.5:4b`), embeddings
 (`nomic-embed-text`), general text answers, medical opt-in, and vision candidates.
 OCR is Tesseract-based; arithmetic uses code. **Qualify installed vision models**
-runs the existing synthetic benchmark from the UI. No model is downloaded or
+runs a separate 17-case mixed-document/blank-image benchmark using the configured
+vision model and settings. The default qualification accuracy is 100%; qualification
+is bound to settings and model digest in `processing_vision_qualification`.
+The legacy CLI's 7/10 invoice-only benchmark does not qualify browser settings.
+No model is downloaded or
 specialized medical model selected automatically. Installation is not evidence
 of suitability for arbitrary documents.
+
+#### Configurable browser preparation
+
+- Model factories receive per-request configuration, never modify shared Ollama,
+  and leave unconfigured CLI callers on their existing defaults.
+- Task settings cover thinking, sampling, context/output and deadlines. Focused
+  generation retries share a deadline and request cap; configured retries never
+  silently extend output budgets. Planning/retrieval have separate request limits.
+- UTF-8 byte caps conservatively bound text input tokens with message/retry reserves.
+  Chunking preserves source offsets and limits embedding input, including headers.
+  Focused answering can shorten a retrieved passage without changing the index;
+  returned offsets, coverage counters and browser warnings disclose the reduced scope.
+  Oversized prepared-note embedding text is rejected explicitly, not truncated.
+- PDF extraction uses native layout text. OCR language/PSM/DPI and quality-affecting
+  settings enter extractor identities; worker deadlines do not change the identity.
+  OCR subprocesses checkpoint each completed page in `extraction_page_cache`.
+  Cancellation stops only their own process group. TIFF frames process sequentially.
+- `web_publications.settings_profile` binds readiness to dependent configuration.
+  Numeric settings normalize before fingerprinting so browser JSON serialization
+  does not invalidate preparation merely by converting `1.0` to `1`.
+  Answer-only edits retain readiness. Source extraction/index/note caches remain
+  preserved when preparation becomes stale; explicit index rebuild is still required.
+- `prepared_structured` stores immutable-version, configuration-bound candidates.
+  Financial parsing supports explicit delimited/aligned columns, configurable
+  aliases/locales and exact decimal reconciliation including running balances.
+  Unsupported lines, unreadable fields and mismatches remain visible. Legal
+  inventories are source passages, not exhaustive legal interpretations.
+- Preparation exposes candidate adoption, typed fact entry/review and previewed
+  calculations via the existing fact engine. Human confirmation is never inferred
+  from a model or a successful reconciliation.
+- Table extraction uses native PDF layout and preserved OCR spacing. Docling remains
+  unevaluated at runtime and is not a new dependency. Complex layouts, uncertain
+  scans and semantic correctness still need human review.
 
 To run the synthetic held-out check against an installed model:
 
@@ -561,7 +653,40 @@ and conversation; it is unavailable while a request is running.
 Response text and coverage details wrap within the result area, including long
 source paths. Index documents before searching or asking. The web server binds only to
 `127.0.0.1`, rejects cross-origin requests, and provides no upload or remote
-access endpoint.
+access endpoint. The public root is a dedicated login page; the app, metadata,
+previews, queries, and cancellation routes require an authenticated account.
+The browser keeps an opaque bearer token in origin-scoped session storage,
+not a password, URL parameter, or port-insensitive cookie. Preview images are
+fetched with authentication and displayed through local blob URLs.
+
+First startup creates the initial `archive` Administrator password through hidden-answer macOS dialogs or secure
+interactive terminal input elsewhere, before binding the server. Cancelled,
+noninteractive, or echoed setup fails closed. Accounts, roles, and salted
+PBKDF2-SHA256 verifiers (600,000 iterations) are stored in
+`<database filename>.web-auth.json` beside the catalogue. POSIX files must be
+owner-only regular files; symlinks and invalid data are rejected. Updates are
+atomic, and legacy single-password files migrate without changing credentials.
+Successful credentials are fingerprint-cached in memory; uncached attempts
+are throttled. Sessions expire after 30 idle minutes or eight hours, and logout,
+password resets, and account changes revoke the affected sessions.
+
+Administrators manage users and custom roles in **People & roles**. The initial
+roles are Administrator, Library manager, Researcher, and Reader. All roles can
+read the shared archive; action permissions are enforced at the API before any
+document action starts. Only Administrators manage access, their role cannot be
+edited, and at least one enabled Administrator must remain. Conversation state,
+progress, and cancellation are scoped to the requesting user.
+
+Use the sidebar to change your password or sign out; Administrators reset other
+users' passwords in the UI. For lost Administrator credentials, stop the server,
+remove only the account file, and restart. This resets all users and roles.
+Never pass passwords on the command line. Manual file imports require the import
+permission but can use standalone absolute paths without a saved parent folder.
+
+These controls affect Archive It only. They do not change OS logins, Ollama
+settings or model availability, other applications, firewall rules, or sync and
+backup configuration. Document processing and Ollama inference still use shared
+CPU, memory, and GPU resources; simultaneous workloads can slow each other down.
 
 ### Visual review
 
@@ -570,8 +695,8 @@ stored original immediately, without a qualified model or a review request.
 The preview loads one page at a time; its page controls do not change the pages
 selected for model review. Preview errors are shown in the page preview area.
 Select the image to open a resizable panel that fits the whole page. Navigate
-pages within the panel, zoom with the buttons, and pan by dragging, scrolling, or
-using the pan buttons; close the panel with **Close** or Escape. Each new page
+pages within the panel, zoom with the icon buttons, and pan by dragging, scrolling, or
+using the arrow buttons; close the panel with the close (×) button or Escape. Each new page
 returns to fit-to-panel zoom. Resize using the corner or the size buttons.
 
 Install one or more local models with `ollama pull gemma3:4b`,
@@ -592,8 +717,10 @@ enter individual pages and ranges separated by commas to narrow it. The browser
 shows the total page count, obtained from the stored original rather than the
 current source path. Up to 1,000 pages can be selected. Reviewing many pages may
 take a long time, and answers are produced separately for each page rather than
-synthesized across pages. The browser previews the rendered pages sent to local
-Ollama; for larger reviews it loads previews on demand from the stored version.
+synthesized across pages. The response adds `page_results` with each page's
+answer and uncertainty and no longer embeds page images; the browser shows one
+**Open document viewer** button, and the viewer loads the stored version's page
+images on demand from `/api/visual-preview`.
 The application reads and verifies the selected catalogue version's original
 bytes; it does not depend on the source file still existing or on OCR retrieval.
 PDF and single-frame image formats are supported, subject to pixel and 8 MiB
@@ -604,7 +731,7 @@ timeouts and incomplete model responses fail explicitly.
 
 Page references identify images, not verified quotations. Vision answers and
 transcribed values are model interpretations and may be incorrect; inspect the
-displayed pages. Only selected pages are reviewed and no complete-document or
+pages in the document viewer. Only selected pages are reviewed and no complete-document or
 semantic verification is claimed. Visual review does not change the stored
 extraction or index and does not record prompts or responses in application
 logs.
@@ -904,25 +1031,88 @@ The separate warning chatbot is unchanged.
 
 ### Explicit enumeration (step 5)
 
-Use enumeration for requests such as "list every amenity" or "enumerate the
-stated renewal conditions".
+Use the **Review matching items across documents** action, or ask a broad
+category question such as "What costs are mentioned in this lease?", for a
+full-text inventory. Requests such as "list every amenity" or "enumerate the
+stated renewal conditions" also use enumeration.
 
 ```bash
 .venv/bin/python document_library.py enumerate 'List every amenity in the lease.' --document DOCUMENT_ID
 .venv/bin/python document_library.py ask 'List every renewal condition in the lease.' --document DOCUMENT_ID
 ```
 
-- Select 1-4 documents explicitly.
+- Select up to the configured preparation document limit (four by default).
 - Enumeration reads all stored extracted text, not top-k search results.
 - No search index is required.
+- Broad cost wording is expanded using the archive's configured `cost_terms`.
+- Time, model-call, batch, and selected-document limits come from Processing &
+  AI profiles. An identical request can resume validated checkpoints; changing
+  the wording creates a separate review.
 - Candidate items remain separate; they are not reduced into a summary.
 - Direct `enumerate` uses Qwen unless `--model` overrides it.
 - In `ask`/`chat`, use `--enumeration-model` independently of the answer model.
 - There is no silent model substitution.
 
-Routing guards send explicit "list/enumerate all/every/each" item requests to
-enumeration. Literal requests for matching passages, files, or documents remain
-search requests.
+Routing guards send broad cost/fee/charge/expense/obligation questions and
+explicit "list/enumerate all/every/each" item requests to enumeration. Literal
+requests for matching passages, files, or documents remain search requests.
+After those guards, an enumeration, focused-search, or summary plan whose
+question explicitly asks for pre- and post-operation/surgery activities in order
+is rerouted to the structured `timeline` operation. With documents explicitly
+selected, a request matching only the activity topic and numbering instructions
+routes directly without model planning. Additional document-scope qualifiers
+still go through normal planning and filter checks. The timeline extracts one
+activity per validated quote, attaches the closest preceding phase/timing
+heading to each quote, requires source quotes for its phase and stated timing,
+then sorts comparable relative timings and numbers each phase independently.
+This keeps a later heading in the same passage from assigning its timing to
+earlier activities; relative "prior to" timings sort before surgery.
+Timeline extraction uses the configurable preparation-task temperature, rather
+than answer-task sampling, so repeated structured activity requests are
+reproducible at the default temperature of zero.
+The model returns one label and quote per activity; validation locates that
+quote in its source and adds phase/timing context from the same document
+version. Explicit phase evidence in the activity passage takes precedence over
+stale carried context. Table-of-contents passages, routine recovery monitoring
+and equipment, and duplicate activities with equivalent relative timing are
+excluded or merged. Whitespace-only differences are matched back to exact
+source text only when the match is unique. Quote provenance and stated timing
+are checked; semantic relevance beyond those narrow exclusions and completeness
+are not.
+Unclear timings are labeled and retain source order; sequence numbers are display
+numbers, not document facts. Explicit recurrence frequencies such as "every hour"
+or "twice daily" are retained as schedule details even though they are not
+comparable to a single before/after-surgery offset. For scheduled-only requests,
+a single clear timed action omitted by the model or returned without its timing can be
+recovered from its exact source quote and validated normally. Stale structured
+activity checkpoints rejected by current timing or phase validation are
+regenerated. Activity review does not checkpoint empty batches.
+Invalid passages are retried as smaller passage or quote-option batches; a
+single quote that remains invalid is marked as unvalidated rather than counted
+as evidence of absence. Other ordered requests are routed to `summarize`:
+an enumeration or focused-search plan whose question asks for order
+(`ORDERED_REQUEST` in `document_query.py`: chronological, "in (the) order" but
+not "in order to", "in sequence", "include sequence", "sequence number(s)",
+sequential, timeline, step-by-step, steps) is rerouted to `summarize` with the
+original question, unless it also names a broad cost/obligation category. The log line is
+"Ordered or step-by-step request routed to whole-document summary". Reason: a
+local diagnosis of a 62,955-character patient guide found that every one of 25
+item-review batches returned `no_relevant_evidence` for a chronological
+activities request, while a summary of the same text produced an ordered answer.
+Structured activity review uses the Answer task model with thinking disabled.
+
+When an enumeration finds no items, the answer names the source file (coverage
+`documents[].filename`; older saved runs fall back to the document ID). The
+browser shows **Summarize instead** when `coverage.operation` is `enumerate`
+and `inventory_item_count` is 0; it reselects the same documents, opens
+Summarize & compare and submits the same question.
+
+Focused answers, syntheses and visual reviews report `model`, `thinking`
+(`on`, `off` or `model default`) and `thinking_rule` in coverage; the browser
+shows them under each result. Enumeration always sends `think=false`;
+summaries and comparisons enable thinking only for `deepseek-r1`; focused
+answers use the Answer task setting, and a recovery answer reports the recovery
+model with thinking off.
 
 #### Amenity-specific checks
 

@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from collections.abc import Callable
+from typing import NotRequired, TypedDict
 
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.prompt_values import ChatPromptValue
@@ -19,6 +20,15 @@ from document_library import DocumentQueryError
 from document_progress import model_name, report_progress
 
 MAX_PROMPT_BYTES = 6000
+
+
+class GenerationStats(TypedDict):
+    requests: int
+    last_no_relevant: int
+    fallback_used: NotRequired[int]
+    recovery_reason: NotRequired[str]
+    reasoning_responses: NotRequired[int]
+    no_relevant_results: NotRequired[int]
 
 
 def invoke_with_deadline(
@@ -322,7 +332,7 @@ def parse_focused_findings(text: str, evidence: list[dict], max_chars: int) -> s
 
 def generate(
     model: Runnable, prompt, allowed: set[int], max_chars: int, *,
-    stage: str, batch: int | str, stats: dict[str, int], allow_no_relevant: bool = True,
+    stage: str, batch: int | str,     stats: GenerationStats, allow_no_relevant: bool = True,
     operation: str = "Synthesis", max_prompt_bytes: int = MAX_PROMPT_BYTES,
     before_call: Callable[[], None] | None = None, max_findings: int = 3,
     retry_truncated: bool = True,
@@ -333,16 +343,23 @@ def generate(
     log_prompts: bool = False,
     truncation_fallback_model: Runnable | None = None,
     request_timeout_seconds: float | None = None,
+    max_attempts: int = 2,
+    max_requests: int | None = None,
+    allow_empty_retry: bool = True,
 ) -> str:
     if len(prompt.to_string().encode("utf-8")) > max_prompt_bytes:
         raise DocumentQueryError(f"{operation} request exceeds prompt budget.")
     attempt = 1
     transport_retries = 0
     deadline_fallback_used = False
-    while attempt <= 2:
+    initial_requests = stats["requests"]
+    while attempt <= max_attempts:
+        if max_requests is not None and stats["requests"] - initial_requests >= max_requests:
+            LOGGER.warning("%s generation request budget exhausted", operation)
+            raise SynthesisRetryError(f"{operation} request budget exhausted; no completed result published.")
         check_cancelled()
         report_progress(f"{stage}: batch {batch}, request {stats['requests'] + 1}, "
-                        f"attempt {attempt}/2; active model={model_name(model)}")
+                        f"attempt {attempt}/{max_attempts}; active model={model_name(model)}")
         if before_call is not None:
             before_call()
         stats["requests"] += 1
@@ -385,6 +402,7 @@ def generate(
                     model = truncation_fallback_model
                     deadline_fallback_used = True
                     stats["fallback_used"] = 1
+                    stats["recovery_reason"] = "request deadline reached"
                     LOGGER.warning("%s recovery reason=deadline model=%s",
                                    operation, model_name(model))
                     attempt += 1
@@ -403,7 +421,7 @@ def generate(
             LOGGER.warning("%s service failure stage=%s batch=%s attempt=%d status=%d",
                            operation, stage, batch, attempt, error.status_code)
             # Ollama uses -1 for an error delivered inside a successful HTTP stream.
-            if transport_retries < 1 and error.status_code in (-1, 500, 502, 503, 504):
+            if transport_retries < max_attempts - 1 and error.status_code in (-1, 500, 502, 503, 504):
                 transport_retries += 1
                 continue
             raise
@@ -432,6 +450,8 @@ def generate(
             no_relevant = json.loads(text)["status"] == "no_relevant_evidence"
             if no_relevant and not allow_no_relevant:
                 raise SynthesisValidationError("relevant_notes_discarded")
+            if no_relevant and attempt > 1 and not allow_empty_retry:
+                raise SynthesisValidationError("empty_corrective_retry")
             stats["last_no_relevant"] = int(no_relevant)
             if no_relevant:
                 stats["no_relevant_results"] = stats.get("no_relevant_results", 0) + 1
@@ -451,7 +471,7 @@ def generate(
                 raise SynthesisTruncatedError(
                     f"{operation} output was truncated stage={stage} batch={batch}."
                 ) from error
-            if attempt == 2:
+            if attempt == max_attempts:
                 raise SynthesisRetryError(
                     f"{operation} validation failed stage={stage} batch={batch} "
                     f"reason={error} after one corrective retry. No completed result published."
@@ -463,6 +483,7 @@ def generate(
             if str(error) == "truncated_output" and truncation_fallback_model is not None:
                 model = truncation_fallback_model
                 stats["fallback_used"] = 1
+                stats["recovery_reason"] = "generation output budget exhausted"
                 LOGGER.warning("%s recovery reason=truncated_output model=%s",
                                operation, model_name(model))
             elif truncated_retry_model is not None:
@@ -521,6 +542,8 @@ def generate(
                 )
             if not allow_no_relevant:
                 correction += " Relevant input notes exist; preserve their findings, not a no-relevant result."
+            elif not allow_empty_retry:
+                correction += " Correct the findings rather than returning an empty batch."
             # Append only fixed diagnostics, never the rejected model output.
             messages[0] = SystemMessage(content=messages[0].text + correction)
             prompt = ChatPromptValue(messages=messages)

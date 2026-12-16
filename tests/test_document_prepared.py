@@ -11,6 +11,7 @@ import pytest
 from chatbot_tech_doc import get_llm
 from document_cancellation import RequestCancelled, request_cancellation
 from document_library import DocumentLibrary, DocumentQueryError
+from document_settings import defaults
 from document_prepared import prepare_notes, prepared_sources
 
 
@@ -72,6 +73,115 @@ def test_prepared_notes_reuse_versioned_quotes_and_reject_stale_versions(prepare
     library.ingest(path)
     with pytest.raises(DocumentQueryError, match="missing or stale"):
         prepared_sources(library, search, model, "pool", [identifier])
+
+
+def test_preparation_budget_converts_context_tokens_to_a_byte_ceiling():
+    from document_prepared import _prompt_budget
+
+    config = defaults()
+    model = get_llm("qwen3.5:4b", processing_config=config, task="preparation")
+
+    assert _prompt_budget(model, config) == 5632
+
+
+def test_preparation_splits_a_single_passage_after_repeated_truncation(
+    prepared_context, monkeypatch,
+):
+    library, identifier, _, model, search, _ = prepared_context
+    text = "Monthly rent is $1200. " + ("Additional obligation details apply. " * 8)
+    record = {
+        "label": 1, "document_id": identifier, "version_id": library.snapshots([identifier])[0].version_id,
+        "segment": 1, "location": {"page": 1, "char_start": 0, "char_end": len(text)},
+        "text": text,
+    }
+    monkeypatch.setattr("document_prepared.records_for", lambda snapshots, **kwargs: [record])
+
+    def respond(**kwargs):
+        source = json.loads(kwargs["messages"][-1]["content"].split("Source passages (JSON):\n", 1)[1])[0]
+        if len(source["text"]) > 120:
+            return iter([{
+                "model": "qwen3.5:4b",
+                "message": {"role": "assistant", "content": "{"},
+                "done": True, "done_reason": "length",
+            }])
+        answer = {
+            "status": "findings",
+            "findings": [{
+                "text": "Lease obligation", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": source["label"], "quote": source["text"]}],
+            }],
+        }
+        return iter([{
+            "model": "qwen3.5:4b",
+            "message": {"role": "assistant", "content": json.dumps(answer)},
+            "done": True, "done_reason": "stop",
+        }])
+
+    monkeypatch.setattr(model._client, "chat", Mock(side_effect=respond))
+
+    result = prepare_notes(library, search, model, [identifier])
+
+    assert result["documents"][0]["notes"] >= 2
+    assert result["model_requests"] >= 4
+    sources = prepared_sources(library, search, model, "rent", [identifier])
+    assert sources
+
+
+def test_preparation_resumes_validated_batches_after_a_later_request_times_out(
+    prepared_context, monkeypatch,
+):
+    library, identifier, _, model, search, _ = prepared_context
+    snapshot = library.snapshots([identifier])[0]
+    records = [
+        {
+            "label": 1, "document_id": identifier, "version_id": snapshot.version_id,
+            "segment": 1, "location": {"page": 1, "char_start": 0, "char_end": 27},
+            "text": "Parking costs $20 per month.",
+        },
+        {
+            "label": 2, "document_id": identifier, "version_id": snapshot.version_id,
+            "segment": 1, "location": {"page": 1, "char_start": 28, "char_end": 54},
+            "text": "Pets require written consent.",
+        },
+    ]
+    monkeypatch.setattr("document_prepared.records_for", lambda snapshots, **kwargs: records)
+    monkeypatch.setattr("document_prepared._batches", lambda records, **kwargs: [[item] for item in records])
+    calls = 0
+
+    def respond(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise TimeoutError("simulated request timeout")
+        source = json.loads(kwargs["messages"][-1]["content"].split("Source passages (JSON):\n", 1)[1])[0]
+        payload = {
+            "status": "findings",
+            "findings": [{
+                "text": "Parking cost" if source["label"] == 1 else "Pet requirement",
+                "conditions": "", "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": source["label"], "quote": source["text"]}],
+            }],
+        }
+        return iter([{
+            "model": "qwen3.5:4b",
+            "message": {"role": "assistant", "content": json.dumps(payload)},
+            "done": True, "done_reason": "stop",
+        }])
+
+    model._client.chat = Mock(side_effect=respond)
+    with pytest.raises(DocumentQueryError, match="time budget"):
+        prepare_notes(library, search, model, [identifier])
+
+    with library.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM synthesis_checkpoints").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM prepared_notes").fetchone()[0] == 0
+
+    result = prepare_notes(library, search, model, [identifier])
+
+    assert result["documents"][0]["notes"] == 2
+    assert calls == 3
+    assert prepared_sources(library, search, model, "parking pets", [identifier])
 
 
 def test_bulk_processing_reuses_both_stages_and_processes_new_versions(prepared_context):

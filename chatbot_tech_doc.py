@@ -754,7 +754,8 @@ def create_rag_chain(
 
 
 @log_activity("Chat client configuration")
-def get_llm(model: str = CHAT_MODEL, *, rewrite: bool = False) -> BaseChatModel:
+def get_llm(model: str = CHAT_MODEL, *, rewrite: bool = False,
+            processing_config: dict | None = None, task: str = "answer") -> BaseChatModel:
     """Configure a local Ollama chat client without invoking the model.
 
     Args:
@@ -773,20 +774,21 @@ def get_llm(model: str = CHAT_MODEL, *, rewrite: bool = False) -> BaseChatModel:
     max_tokens = REWRITE_MAX_TOKENS if rewrite else 2048
     LOGGER.debug("Chat client timeout_seconds=%.1f context_tokens=8192 output_tokens=%d rewrite=%s",
                  REQUEST_TIMEOUT_SECONDS, max_tokens, rewrite)
-    return ChatOllama(
-        model=model,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.0,
-        num_ctx=8192,
-        num_predict=max_tokens,
-        reasoning=False if medical else not rewrite,
-        keep_alive=0 if medical else None,
-        client_kwargs={"timeout": REQUEST_TIMEOUT_SECONDS, "trust_env": False},
-    )
+    options = {
+        "base_url": OLLAMA_BASE_URL, "temperature": 0.0, "num_ctx": 8192,
+        "num_predict": max_tokens, "reasoning": not rewrite,
+        "client_kwargs": {"timeout": REQUEST_TIMEOUT_SECONDS, "trust_env": False},
+    }
+    if processing_config is not None:
+        from document_settings import chat_options
+        options.update(chat_options(processing_config, task))
+    if medical:
+        options["reasoning"] = False
+    return ChatOllama(model=model, keep_alive=0 if medical else None, **options)
 
 
 @log_activity("Embedding client configuration")
-def get_embeddings(model: str = EMBEDDING_MODEL) -> Embeddings:
+def get_embeddings(model: str = EMBEDDING_MODEL, *, processing_config: dict | None = None) -> Embeddings:
     """Configure a local Ollama embedding client without embedding any text.
 
     Args:
@@ -796,10 +798,14 @@ def get_embeddings(model: str = EMBEDDING_MODEL) -> Embeddings:
         An embedding client with a request timeout and proxy inheritance disabled.
     """
     LOGGER.debug("Embedding client timeout_seconds=%.1f", REQUEST_TIMEOUT_SECONDS)
-    return OllamaEmbeddings(
-        model=model, base_url=OLLAMA_BASE_URL,
-        client_kwargs={"timeout": REQUEST_TIMEOUT_SECONDS, "trust_env": False},
-    )
+    if processing_config is not None:
+        settings = processing_config["embedding"]
+        return OllamaEmbeddings(
+            model=model, base_url=processing_config["endpoint"], num_ctx=settings["context"],
+            client_kwargs={"timeout": settings["timeout"], "trust_env": False},
+        )
+    return OllamaEmbeddings(model=model, base_url=OLLAMA_BASE_URL,
+                            client_kwargs={"timeout": REQUEST_TIMEOUT_SECONDS, "trust_env": False})
 
 
 @log_activity("Application initialization")

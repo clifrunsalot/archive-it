@@ -9,6 +9,8 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 import document_ocr as ocr
+from document_settings import defaults
+from document_vision import page_count, render_pages
 
 
 def image_bytes():
@@ -144,6 +146,29 @@ def test_worker_timeout_stops_own_process_group(tmp_path, monkeypatch):
         ocr.extract_local(b"synthetic", ".png")
     kill.assert_called_once_with(12345, ocr.signal.SIGKILL)
     assert process.wait.call_count == 2
+
+
+def test_configured_multiframe_images_resume_completed_ocr_pages(tmp_path, monkeypatch):
+    source = tmp_path / "scan.tiff"
+    first, second = Image.new("RGB", (100, 100), "white"), Image.new("RGB", (100, 100), "blue")
+    first.save(source, save_all=True, append_images=[second])
+    first.close()
+    second.close()
+    settings = dict(defaults()["ocr"], cache_database=str(tmp_path / "cache.sqlite3"), cache_key="synthetic")
+    recognize = Mock(side_effect=["First page", ocr.LocalExtractionError("ocr_timeout")])
+    monkeypatch.setattr(ocr, "ocr_image", recognize)
+    with pytest.raises(ocr.LocalExtractionError, match="ocr_timeout"):
+        ocr.worker(source, False, settings)
+    recognize = Mock(return_value="Second page")
+    monkeypatch.setattr(ocr, "ocr_image", recognize)
+    result = ocr.worker(source, False, settings)
+    assert [page["text"] for page in result["pages"]] == ["First page", "Second page"]
+    assert recognize.call_count == 1
+    data = source.read_bytes()
+    assert page_count(data, ".tiff", options=defaults()["ocr"]) == 2
+    rendered = render_pages(data, ".tiff", [2], options=defaults()["ocr"])
+    with Image.open(io.BytesIO(rendered[0])) as image:
+        assert image.getpixel((50, 50)) == (0, 0, 255)
 
 
 @pytest.mark.parametrize("payload,returncode,reason", [

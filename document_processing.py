@@ -43,6 +43,9 @@ class ProcessingStore:
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(web_processing)")}
             if "completed_at" not in columns:
                 connection.execute("ALTER TABLE web_processing ADD COLUMN completed_at TEXT")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(web_publications)")}
+            if "settings_profile" not in columns:
+                connection.execute("ALTER TABLE web_publications ADD COLUMN settings_profile TEXT NOT NULL DEFAULT ''")
 
     def recover(self) -> None:
         with closing(self.library.connect()) as connection, connection:
@@ -98,7 +101,8 @@ class ProcessingStore:
             )
 
     def publish(self, identifier: str, version: int, profile: str, note_model: str | None,
-                limitations: list[str], *, text_ready: bool = True, visual_ready: bool = False) -> None:
+                limitations: list[str], *, text_ready: bool = True, visual_ready: bool = False,
+                settings_profile: str = "") -> None:
         with closing(self.library.connect()) as connection, connection:
             current = connection.execute(
                 "SELECT current_version FROM documents WHERE id=?", (identifier,),
@@ -106,8 +110,11 @@ class ProcessingStore:
             if current is None or current["current_version"] != version:
                 raise DocumentQueryError("Document version changed during processing. Rerun Processing.")
             connection.execute(
-                "INSERT OR REPLACE INTO web_publications VALUES (?, ?, ?, ?, ?, ?)",
-                (version, profile, note_model, json.dumps(limitations), int(text_ready), int(visual_ready)),
+                "INSERT OR REPLACE INTO web_publications "
+                "(version_id,index_profile,note_model,limitations,text_ready,visual_ready,settings_profile) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (version, profile, note_model, json.dumps(limitations), int(text_ready), int(visual_ready),
+                 settings_profile),
             )
             connection.execute(
                 "INSERT INTO web_processing(document_id, source_stamp, state, stage, error, completed_at) "
@@ -117,7 +124,8 @@ class ProcessingStore:
                 (identifier, "ready_with_limitations" if limitations else "ready"),
             )
 
-    def status(self, documents: list[dict], profile: str) -> dict[str, dict]:
+    def status(self, documents: list[dict], profile: str, *,
+               settings_profiles: dict[str, str] | None = None, allow_legacy: bool = True) -> dict[str, dict]:
         with closing(self.library.connect()) as connection:
             jobs = {row["document_id"]: dict(row) for row in connection.execute("SELECT * FROM web_processing")}
             publications = {row["version_id"]: dict(row) for row in connection.execute(
@@ -127,6 +135,11 @@ class ProcessingStore:
         for document in documents:
             job = jobs.get(document["id"])
             publication = publications.get(document["current_version"])
+            stale_settings = bool(publication and settings_profiles is not None
+                                  and publication["settings_profile"] != settings_profiles[document["id"]]
+                                  and (publication["settings_profile"] or not allow_legacy))
+            if stale_settings:
+                publication = None
             state = job["state"] if job else "awaiting_processing"
             if state.startswith("ready") and publication is None:
                 state = "awaiting_processing"
@@ -139,11 +152,13 @@ class ProcessingStore:
                 "text_ready": bool(publication["text_ready"]) if publication else False,
                 "visual_ready": bool(publication["visual_ready"]) if publication else False,
                 "completed_at": job["completed_at"] if job else None,
+                "settings_changed": stale_settings,
             }
         return result
 
-    def require_ready(self, documents: list[dict], profile: str, *, visual: bool = False) -> dict[str, int]:
-        statuses = self.status(documents, profile)
+    def require_ready(self, documents: list[dict], profile: str, *, visual: bool = False,
+                      settings_profiles: dict[str, str] | None = None, allow_legacy: bool = True) -> dict[str, int]:
+        statuses = self.status(documents, profile, settings_profiles=settings_profiles, allow_legacy=allow_legacy)
         capability = "visual_ready" if visual else "text_ready"
         blocked = [{"document_id": entry["id"], "filename": Path(entry["source_path"]).name,
                     **statuses[entry["id"]]}

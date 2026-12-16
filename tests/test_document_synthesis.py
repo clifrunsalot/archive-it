@@ -81,6 +81,1196 @@ def test_comparison_reads_selected_extractions_without_index(documents):
                for call in model.call_args_list)
 
 
+def test_timeline_renders_separate_numbered_phases_in_supported_time_order(documents):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Pre-operative checklist: One day before surgery, wash with Hibiclens. "
+        "Three weeks before surgery, schedule pre-admission testing. "
+        "Post-operative care: Three days after surgery, shower. "
+        "Immediately after surgery, walk with assistance."
+    )
+    library.ingest(path)
+    calls = []
+
+    def extract(prompt):
+        calls.append(prompt)
+        source = json.loads(
+            prompt.to_messages()[-1].content.split("Source passages (JSON):\n", 1)[1]
+        )[0]
+        options = source["quote_options"]
+
+        candidates = [
+            ("wash with Hibiclens", "Wash with Hibiclens", "One day before surgery"),
+            ("schedule pre-admission testing", "Schedule pre-admission testing",
+             "Three weeks before surgery"),
+            ("shower", "Shower", "Three days after surgery"),
+            ("walk with assistance", "Walk with assistance", "Immediately after surgery"),
+        ]
+        findings = [{
+            "timing": timing, "activity": activity,
+            "quote_id": next(option["quote_id"] for option in options if phrase in option["text"]),
+        } for phrase, activity, timing in candidates
+            if any(phrase in option["text"] for option in options)]
+        return AIMessage(content=json.dumps({
+            "status": "findings" if findings else "no_relevant_evidence",
+            "findings": findings,
+        }))
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(extract), "timeline",
+        "List pre- and post-operation activities in sequence", ids[:1],
+    )
+
+    pre = result.answer.split("Post-operation", 1)[0]
+    post = "Post-operation" + result.answer.split("Post-operation", 1)[1]
+    assert pre.index("Schedule pre-admission testing") < pre.index("Wash with Hibiclens")
+    assert "1. Schedule pre-admission testing" in pre
+    assert "2. Wash with Hibiclens" in pre
+    assert post.index("1. Walk with assistance") < post.index("2. Shower")
+    assert "[1]" in result.answer
+    assert result.coverage["activity_count"] == 4
+    assert result.coverage["activity_ordering"].startswith("stated relative timing")
+    assert calls
+
+
+def test_timeline_temperature_is_bound_to_model_and_separates_checkpoints(documents, monkeypatch):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text("Pre-operative checklist: Three weeks before surgery, schedule testing.")
+    identifier = library.ingest(path)
+    model = ChatOllama(model="qwen3.5:4b", temperature=0.7)
+    seen = []
+
+    def generate(run, bound_model, prompt, allowed, max_chars, **kwargs):
+        seen.append((bound_model.bound.temperature, run.profile))
+        return '{"status":"no_relevant_evidence","findings":[]}'
+
+    monkeypatch.setattr(synthesis.SynthesisRun, "generate", generate)
+    synthesis.synthesize(
+        library, model, "timeline", "List activities before and after surgery",
+        [identifier], temperature=0,
+    )
+
+    assert seen[0][0] == 0
+    profile = json.loads(seen[0][1])
+    model_profile = json.loads(profile["model"])
+    assert model_profile["temperature"] == 0
+
+
+def test_timeline_binds_a_phase_and_quote_constrained_schema(
+    documents, monkeypatch, sync_ollama_transport,
+):
+    from chatbot_tech_doc import get_llm
+
+    library, _ = documents
+    client = get_llm("qwen3.5:4b")
+    text = "Pre-operative checklist: Three weeks before surgery, schedule pre-admission testing."
+    source = {
+        "label": 4, "document_id": "doc", "version_id": 1, "segment": 1,
+        "location": {"page": 1, "char_start": 0, "char_end": len(text)},
+        "source_path": "source.pdf", "text": text,
+        "activity_quote_options": [{"quote_id": 1, "text": text}],
+        "activity_phase_context": {
+            "phase": "pre_operation", "label": 4, "quote": "Pre-operative checklist",
+        },
+        "activity_timing_context": {
+            "label": 4, "quote": text, "timing": "Three weeks before surgery",
+            "phase": "pre_operation",
+        },
+    }
+    sources = {4: source}
+    schema = synthesis.activity_schema(sources)
+    response = {
+        "status": "findings",
+        "findings": [{
+            "timing": "Three weeks before surgery",
+            "activity": "Schedule pre-admission testing", "quote_id": 1,
+        }],
+    }
+    chat = Mock(return_value=iter([{
+        "model": client.model,
+        "message": {"role": "assistant", "content": json.dumps(response)},
+        "done": True, "done_reason": "stop",
+    }]))
+    monkeypatch.setattr(client._client, "chat", chat)
+    run = synthesis.SynthesisRun(library, None, 60, 2)
+
+    result = run.generate(
+        client.bind(reasoning=False, format=synthesis.OUTPUT_SCHEMA),
+        synthesis.activity_prompt("List activities", "input", [source]),
+        {4}, synthesis.MAX_ENUMERATION_NOTE_CHARS, stage="timeline", batch=1,
+        stats={"requests": 0}, schema=schema, max_findings=synthesis.ACTIVITY_MAX_FINDINGS,
+        response_parser=lambda value: synthesis.parse_activity_batch(value, sources, 24000),
+        reject_reasoning=True,
+    )
+
+    assert json.loads(result)["findings"][0]["phase"] == "pre_operation"
+    assert chat.call_args.kwargs["format"] == schema
+    assert chat.call_args.kwargs["think"] is False
+
+
+def test_timeline_prompt_combines_phase_and_timing_context():
+    source = {
+        "label": 4,
+        "activity_quote_options": [{"quote_id": 1, "text": "Walk with assistance."}],
+        "activity_phase_context": {
+            "phase": "post_operation", "label": 4, "quote": "Post-operative care",
+        },
+        "activity_timing_context": {
+            "label": 4, "quote": "Overnight Stay", "timing": "Overnight Stay",
+            "phase": "post_operation",
+        },
+    }
+
+    content = synthesis.activity_prompt("List activities", "input", [source]).to_messages()[
+        -1
+    ].content
+    evidence = json.loads(content.split("Source passages (JSON):\n", 1)[1])
+
+    assert evidence[0]["quote_options"][0]["section_context"] == {
+        "phase": "post_operation",
+        "timing": "Overnight Stay",
+        "headings": ["Post-operative care", "Overnight Stay"],
+    }
+    assert "section_context" not in evidence[0]
+
+
+def test_timeline_compact_findings_verify_quote_phase_and_timing():
+    source = {
+        1: {"text": (
+            "Pre-operative checklist\nThree weeks before surgery:\n"
+            "Contact your insurer.\nPost-operative care\nWalk with help."
+        ), "activity_quote_options": [
+            {"quote_id": 1, "text": "Contact your insurer."},
+            {"quote_id": 2, "text": "Walk with help."},
+        ], "activity_phase_context": {
+            "phase": "pre_operation", "label": 1, "quote": "Pre-operative checklist",
+        }, "activity_timing_context": {
+            "label": 1, "quote": "Three weeks before surgery:",
+            "timing": "Three weeks before surgery", "phase": "pre_operation",
+        }}
+    }
+    item = {
+        "phase": "pre_operation", "timing": "Three weeks before surgery",
+        "activity": "Contact your insurer", "quote_id": 1,
+    }
+
+    def parse(finding):
+        return json.loads(synthesis.parse_activity_batch(
+            json.dumps({"status": "findings", "findings": [finding]}), source, 24000,
+        ))["findings"][0]
+
+    finding = parse(item)
+    assert any(item["quote"] == "Contact your insurer." for item in finding["evidence"])
+    with pytest.raises(SynthesisValidationError, match="invalid_supporting_quote_id"):
+        parse({**item, "quote_id": 99})
+    assert parse({**item, "timing": "Four weeks before surgery"})["timing"] == (
+        "Three weeks before surgery"
+    )
+    with pytest.raises(SynthesisValidationError, match="activity_phase_not_in_source"):
+        parse({**item, "quote_id": 2})
+
+
+def test_timeline_timing_validation_is_case_insensitive():
+    sources = {
+        1: {
+            "text": "Walk with assistance.",
+            "activity_quote_options": [{"quote_id": 1, "text": "Walk with assistance."}],
+            "activity_phase_context": {
+                "phase": "post_operation", "label": 2, "quote": "Post-operative care",
+            },
+            "activity_timing_context": {
+                "label": 2, "quote": "Overnight Stay", "timing": "Overnight Stay",
+                "phase": "post_operation",
+            },
+        },
+        2: {"text": "Post-operative care\nOvernight Stay", "activity_context_only": True},
+    }
+    result = synthesis.parse_activity_batch(json.dumps({
+        "status": "findings",
+        "findings": [{
+            "phase": "post_operation", "timing": "Overnight stay",
+            "activity": "Walk with assistance", "quote_id": 1,
+        }],
+    }), sources, 24000)
+
+    assert json.loads(result)["findings"][0]["timing"].casefold() == "overnight stay"
+
+
+def test_timeline_quote_phase_overrides_stale_heading_context():
+    sources = {
+        1: {
+            "document_id": "doc", "version_id": 1,
+            "text": "Contact your insurer before surgery.",
+            "activity_quote_options": [{"quote_id": 1, "text": "Contact your insurer before surgery."}],
+            "activity_phase_context": {
+                "phase": "post_operation", "label": 2, "quote": "Post-operative care",
+            },
+        },
+        2: {
+            "document_id": "doc", "version_id": 1, "text": "Post-operative care",
+            "activity_context_only": True,
+        },
+    }
+    response = json.dumps({
+        "status": "findings",
+        "findings": [{
+            "timing": "Not specified", "activity": "Contact your insurer", "quote_id": 1,
+        }],
+    })
+
+    finding = json.loads(synthesis.parse_activity_batch(response, sources, 24000))["findings"][0]
+
+    assert finding["phase"] == "pre_operation"
+    assert all(item["label"] != 2 for item in finding["evidence"])
+
+
+def test_timeline_keeps_valid_findings_despite_a_contradictory_status():
+    source = {
+        1: {
+            "document_id": "doc", "version_id": 1,
+            "text": "Post-operative care\nAfter surgery, transfer to PACU.",
+            "activity_quote_options": [{"quote_id": 1, "text": "After surgery, transfer to PACU."}],
+            "activity_phase_context": {
+                "phase": "post_operation", "label": 1, "quote": "Post-operative care",
+            },
+        },
+    }
+    response = json.dumps({
+        "status": "no_relevant_evidence",
+        "findings": [{
+            "timing": "After surgery", "activity": "Transfer to PACU", "quote_id": 1,
+        }],
+    })
+
+    finding = json.loads(synthesis.parse_activity_batch(response, source, 24000))["findings"][0]
+
+    assert finding["phase"] == "post_operation"
+    assert finding["activity"] == "Transfer to PACU"
+
+
+def test_activity_scope_prompt_drops_only_trailing_formatting_clauses():
+    question = (
+        "Generate a list of scheduled activities for pre- and post-operation. "
+        "Order by sequence number. Instead of making paragraphs, convert them into a numbered list. "
+        "Under pre-operation, number each activity in chronological order."
+    )
+
+    assert synthesis.activity_scope_question(question) == (
+        "Generate a list of scheduled activities for pre- and post-operation."
+    )
+    assert synthesis.activity_scope_question("List only medication activities before surgery.") == (
+        "List only medication activities before surgery."
+    )
+
+
+def test_timeline_activity_timing_overrides_section_timing_context():
+    text = (
+        "Pre-operative checklist\nAdvance Directive: If you have an advance directive, "
+        "bring a copy to the hospital "
+        "on the day of surgery."
+    )
+    sources = {
+        1: {
+            "document_id": "doc", "version_id": 1, "text": text,
+            "activity_quote_options": [{"quote_id": 1, "text": text}],
+            "activity_phase_context": {
+                "phase": "pre_operation", "label": 1, "quote": "Pre-operative checklist",
+            },
+            "activity_timing_context": {
+                "phase": "pre_operation", "label": 2, "quote": "Three weeks before surgery",
+                "timing": "Three weeks before surgery",
+            },
+        },
+        2: {
+            "document_id": "doc", "version_id": 1, "text": "Three weeks before surgery",
+            "activity_context_only": True,
+        },
+    }
+    response = json.dumps({
+        "status": "findings",
+        "findings": [{
+            "timing": "Three weeks before surgery",
+            "activity": "Bring a copy of the advance directive to the hospital",
+            "quote_id": 1,
+        }],
+    })
+
+    finding = json.loads(synthesis.parse_activity_batch(response, sources, 24000))["findings"][0]
+
+    assert finding["timing"] == "the day of surgery"
+
+
+def test_timeline_uses_the_matching_direct_time_instead_of_the_section_default():
+    context = {
+        "phase": "pre_operation", "label": 1,
+        "quote": "What to Do the Day/Night before Surgery:",
+        "timing": "the Day/Night before Surgery",
+    }
+
+    timing, quote = synthesis._supported_timing(
+        "pre_operation", "the evening before surgery", context,
+        "You will receive a call the evening before surgery with the arrival time "
+        "for the day of surgery.",
+    )
+
+    assert timing == "the evening before surgery"
+    assert quote == "the evening before surgery"
+    assert synthesis.activity_time_offset("post_operation", "Overnight stay") == 0.5
+    assert synthesis.activity_time_offset("post_operation", "Day of surgery") == 0.25
+    assert synthesis.activity_time_offset("post_operation", "after 72 hours") == 3
+    assert synthesis.activity_time_offset(
+        "pre_operation", "three days prior    to surgery",
+    ) == -3
+    assert synthesis.activity_time_offset(
+        "post_operation", "30 minutes after taking pain medication",
+    ) is None
+    assert synthesis.activity_time_offset("pre_operation", "30 days before") == -30
+    assert synthesis.activity_time_offset(
+        "pre_operation", "30 days before discharge",
+    ) is None
+    assert synthesis.activity_time_offset("post_operation", "After surgery") == 0
+
+
+def test_timeline_keeps_complete_direct_timing_and_discards_negative_placeholders():
+    quote = (
+        "You may be asked to arrive at the hospital up to two hours before "
+        "the scheduled surgery time."
+    )
+    timing, timing_quote = synthesis._supported_timing(
+        "pre_operation", "two hours before the scheduled surgery t.", None, quote,
+    )
+
+    assert timing == "two hours before the scheduled surgery time"
+    assert timing_quote == timing
+
+    findings = json.dumps({"status": "findings", "findings": [{
+        "phase": "post_operation", "timing": "Day of surgery",
+        "activity": (
+            "No distinct patient activities described; only general instructions "
+            "regarding anticoagulants and medication adherence are mentioned."
+        ), "conditions": "",
+        "assessment": "established", "uncertainty": "",
+        "evidence": [{"label": 1, "quote": "Post-operative care."}],
+    }]})
+    rendered, activities = synthesis.render_activity_timeline(
+        [findings], {1: {
+            "text": "Post-operative care.", "document_id": "doc", "version_id": 1,
+            "segment": 1, "source_path": "source.pdf", "location": {"page": 1},
+        }},
+        scheduled_only=True,
+    )
+
+    assert "No distinct patient activities described" not in rendered
+    assert activities == []
+
+
+def test_timeline_accepts_home_care_headings_as_postoperative_phase_evidence():
+    text = (
+        "Caring For Your Incision:\n"
+        "You may shower (not bathe) after 72 hours, unless instructed by your surgeon."
+    )
+    record = {
+        "label": 1, "document": "doc", "document_id": "doc", "version_id": 1,
+        "segment": 1, "source_path": "source.pdf", "location": {"page": 1},
+        "text": text,
+    }
+    record = synthesis.add_activity_context([record])[0]
+    record = synthesis.add_activity_quote_options([record])[0]
+    quote = next(option for option in record["activity_quote_options"]
+                 if "You may shower" in option["text"])
+    response = json.dumps({
+        "status": "no_relevant_evidence",
+        "findings": [{
+            "timing": "after 72 hours", "activity": "Shower",
+            "quote_id": quote["quote_id"],
+        }],
+    })
+
+    canonical = synthesis.parse_activity_batch(response, {1: record}, 24000)
+    rendered, activities = synthesis.render_activity_timeline(
+        [canonical], {1: record}, scheduled_only=True,
+    )
+
+    assert activities[0]["phase"] == "post_operation"
+    assert activities[0]["timing"] == "after 72 hours"
+    assert "1. Shower" in rendered
+
+
+def test_timeline_accepts_timing_derived_from_a_section_heading():
+    heading = "Post Anesthesia Care Unit (PACU) – Recovery:"
+    sources = {
+        1: {
+            "document_id": "doc", "version_id": 1,
+            "text": "You will be transferred to the PACU.",
+            "activity_quote_options": [{
+                "quote_id": 1, "text": "You will be transferred to the PACU.",
+            }],
+            "activity_phase_context": {
+                "phase": "post_operation", "label": 2, "quote": heading,
+            },
+            "activity_timing_context": {
+                "phase": "post_operation", "label": 2,
+                "quote": heading, "timing": "After surgery",
+            },
+        },
+        2: {"document_id": "doc", "version_id": 1, "text": heading},
+    }
+    response = json.dumps({
+        "status": "no_relevant_evidence",
+        "findings": [{
+            "timing": "After surgery",
+            "activity": "Transfer to PACU", "quote_id": 1,
+        }],
+    })
+
+    finding = json.loads(synthesis.parse_activity_batch(response, sources, 24000))[
+        "findings"
+    ][0]
+
+    assert finding["phase"] == "post_operation"
+    assert finding["timing"] == "After surgery"
+    assert any(item["quote"] == heading for item in finding["evidence"])
+
+
+def test_timeline_scheduled_query_keeps_activities_with_direct_time_anchors():
+    record = {
+        "activity_quote_options": [{
+            "quote_id": 1,
+            "text": "Shower 72 hours after surgery if cleared by your care team.",
+        }],
+    }
+
+    assert synthesis.activity_has_timing_evidence(record)
+
+
+def test_timeline_scheduled_only_omits_untimed_and_placeholder_items():
+    sources = {
+        label: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": label, "char_start": 0},
+            "text": quote,
+        }
+        for label, quote in (
+            (1, "Schedule pre-admission testing three weeks before surgery."),
+            (2, "Follow general recovery advice."),
+            (3, "None."),
+        )
+    }
+    findings = [json.dumps({
+        "status": "findings",
+        "findings": [
+            {
+                "phase": "pre_operation", "timing": "Three weeks before surgery",
+                "activity": "Schedule pre-admission testing", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 1, "quote": sources[1]["text"]}],
+            },
+            {
+                "phase": "post_operation", "timing": "Not specified",
+                "activity": "Follow general recovery advice", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 2, "quote": sources[2]["text"]}],
+            },
+            {
+                "phase": "post_operation", "timing": "After surgery",
+                "activity": "None", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 3, "quote": sources[3]["text"]}],
+            },
+        ],
+    })]
+
+    answer, activities = synthesis.render_activity_timeline(
+        findings, sources, scheduled_only=True,
+    )
+
+    assert "Schedule pre-admission testing" in answer
+    assert "Follow general recovery advice" not in answer
+    assert "\nNone" not in answer
+    assert len(activities) == 1
+
+
+def test_timeline_excludes_contents_and_deduplicates_equivalent_times():
+    assert synthesis.is_activity_contents({"text": "Table of Contents\nWhat to Do 3 Weeks before Surgery"})
+    assert synthesis.is_activity_contents({"text": (
+        "Follow Up Visit\nPain Management\nPain Medication Side Effects\n"
+        "Caring for Your Incision\nActivity\nHome Safety\nSigns of Infection\n"
+        "Pre-Operative Exercises\nPost-Operative Exercises\nResource Telephone Numbers\n3"
+    )})
+    assert not synthesis.is_activity_contents({"text": (
+        "Pre-operative checklist\nComplete lab tests before surgery.\n"
+        "Contact your insurer to confirm coverage.\nBring your medication list.\n"
+        "Arrive at the hospital in the morning.\n10"
+    )})
+    sources = {
+        1: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": 1, "char_start": 0},
+            "text": "Complete pre-admission testing.",
+        },
+        2: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": 1, "char_start": 40},
+            "text": "Complete pre-admission testing again.",
+        },
+        3: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": 1, "char_start": 80},
+            "text": "Monitor vital signs.",
+        },
+        4: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": 1, "char_start": 100},
+            "text": "Repeat the washing process with Hibiclens.",
+        },
+        5: {
+            "document_id": "doc", "version_id": 1, "segment": 1,
+            "source_path": "source.pdf", "location": {"page": 1, "char_start": 140},
+            "text": "Apply the Hibiclens soap to a washcloth.",
+        },
+    }
+    findings = [json.dumps({
+        "status": "findings",
+        "findings": [
+            {
+                "phase": "pre_operation", "timing": "Three weeks before surgery",
+                "activity": "Complete Pre-Admission Testing", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 1, "quote": "Complete pre-admission testing."}],
+            },
+            {
+                "phase": "pre_operation", "timing": "3 weeks before surgery",
+                "activity": "Complete Pre-Admission Testing", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 2, "quote": "Complete pre-admission testing again."}],
+            },
+            {
+                "phase": "post_operation", "timing": "After surgery",
+                "activity": "Monitor vital signs", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 3, "quote": "Monitor vital signs."}],
+            },
+            {
+                "phase": "pre_operation", "timing": "Morning of Surgery",
+                "activity": "Wash with Hibiclens", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 4, "quote": "Repeat the washing process with Hibiclens."}],
+            },
+            {
+                "phase": "pre_operation", "timing": "Morning of Surgery",
+                "activity": "Repeat the washing process with Hibiclens", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 4, "quote": "Repeat the washing process with Hibiclens."}],
+            },
+            {
+                "phase": "pre_operation", "timing": "Morning of Surgery",
+                "activity": "Apply the Hibiclens soap to a washcloth", "conditions": "",
+                "assessment": "established", "uncertainty": "",
+                "evidence": [{"label": 5, "quote": "Apply the Hibiclens soap to a washcloth."}],
+            },
+        ],
+    })]
+
+    answer, activities = synthesis.render_activity_timeline(findings, sources)
+
+    assert answer.count("Complete Pre-Admission Testing") == 1
+    assert "Monitor vital signs" not in answer
+    assert answer.count("Hibiclens") == 1
+    assert "Apply the Hibiclens soap" not in answer
+    assert len(activities) == 2
+
+
+def test_timeline_quote_options_keep_action_sentences_only():
+    records = synthesis.add_activity_quote_options([{
+        "label": 1,
+        "text": (
+            "The guide explains the hospital program.\n\n"
+            "Contact your insurer before surgery.\n\n"
+            "The hospital has a recovery unit.\n\n"
+            "you received before surgery."
+        ),
+    }])
+
+    assert [option["text"] for option in records[0]["activity_quote_options"]] == [
+        "Contact your insurer before surgery."
+    ]
+
+
+def test_timeline_quote_options_keep_wrapped_bullet_text_together():
+    record = {
+        "label": 1,
+        "text": (
+            "o   Remove electrical cords and other\n"
+            "       obstructions from walkways to\n"
+            "       prevent falls\n"
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert len(options) == 1
+    assert "Remove electrical cords and other" in options[0]["text"]
+    assert "obstructions from walkways to" in options[0]["text"]
+    assert "prevent falls" in options[0]["text"]
+
+
+def test_timeline_splits_child_preparation_actions_into_separate_options():
+    record = {
+        "label": 1,
+        "text": (
+            "\uf0a7   Prepare Your Home:\n"
+            "       o   Clean your home\n"
+            "       o   Do laundry and put it away\n"
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert len(options) == 2
+    assert "Clean your home" in options[0]["text"]
+    assert "Do laundry and put it away" in options[1]["text"]
+
+
+def test_timeline_splits_multiple_instructions_inside_a_bullet():
+    record = {
+        "label": 1,
+        "text": (
+            "Caring For Your Incision:\n"
+            "o   You may shower after 72 hours, unless instructed by your surgeon. "
+            "You may not take a bath or go swimming until your incision is fully healed."
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert len(options) == 2
+    assert "You may shower after 72 hours" in options[0]["text"]
+    assert "You may not take a bath or go swimming" in options[1]["text"]
+    assert synthesis.ACTIVITY_NON_EVENT.match("Follow the instructions listed here.")
+
+
+def test_timeline_separates_distinct_arrival_call_and_arrival_times():
+    record = {
+        "label": 1,
+        "text": (
+            "o   Determine Your Hospital Arrival Time:\n"
+            "You will receive a call from the hospital the evening before surgery.\n"
+            "You may be asked to arrive at the hospital up to two hours before the scheduled surgery time."
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert any("call from the hospital the evening before surgery" in o["text"] for o in options)
+    assert any("arrive at the hospital up to two hours before" in o["text"] for o in options)
+
+
+def test_timeline_separates_arrival_call_time_from_arrival_day():
+    record = {
+        "label": 1,
+        "text": (
+            "Pre-operative checklist\nWhat to Do the Day/Night before Surgery:\n"
+            "You will receive a call from the hospital the evening before instructing you "
+            "on what time you will need to arrive at the hospital on the day of surgery."
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+    call = next(option for option in options if "receive a call" in option["text"])
+
+    assert call["text"].endswith("evening before")
+    assert synthesis.ACTIVITY_TIMING_MENTION.search(call["text"])
+    assert "day of surgery" not in call["text"].casefold()
+
+
+def test_timeline_prompt_assigns_the_timing_heading_for_each_quote():
+    record = {
+        "label": 1, "document": "doc", "document_id": "doc", "version_id": 1,
+        "segment": 1, "source_path": "source.pdf", "location": {"page": 1},
+        "text": (
+            "Pre-operative checklist\nWhat to Do 3 Days before Surgery:\n"
+            "Hydrate by drinking water for three days prior to surgery.\n"
+            "What to Do the Day/Night before Surgery:\n"
+            "Determine your hospital arrival time."
+        ),
+    }
+    record = synthesis.add_activity_context([record])[0]
+    record = synthesis.add_activity_quote_options([record])[0]
+    content = synthesis.activity_prompt("List activities", "input", [record]).to_messages()[
+        -1
+    ].content
+    evidence = json.loads(content.split("Source passages (JSON):\n", 1)[1])[0]
+    hydration = next(
+        option for option in evidence["quote_options"] if "hydrate" in option["text"].casefold()
+    )
+    arrival = next(
+        option for option in evidence["quote_options"]
+        if "determine your hospital" in option["text"].casefold()
+    )
+
+    assert hydration["section_context"]["timing"] == "3 Days before Surgery"
+    assert arrival["section_context"]["timing"] == "the Day/Night before Surgery"
+
+
+def test_timeline_keeps_recovery_room_context_with_the_exercise():
+    record = {
+        "label": 1,
+        "text": (
+            "Post-Operative Hip or Knee Replacement Exercises\n"
+            "The first exercise, ankle pumps, should be performed at least every hour "
+            "whenever you are awake. Start in the recovery room."
+        ),
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert any(
+        "ankle pumps" in option["text"].casefold()
+        and "start in the recovery room" in option["text"].casefold()
+        for option in options
+    )
+    assert not any(
+        option["text"].strip().casefold() == "start in the recovery room."
+        for option in options
+    )
+
+
+def test_timeline_excludes_exercise_repetition_counts_as_separate_activities():
+    record = {
+        "label": 1, "text": "Perform 10 repetitions, 3 times per day.",
+    }
+
+    options = synthesis.add_activity_quote_options([record])[0]["activity_quote_options"]
+
+    assert options == []
+
+
+def test_scheduled_timeline_keeps_explicit_recurring_activity_frequency():
+    text = (
+        "Post-Operative Hip or Knee Replacement Exercises\n"
+        "The first exercise, ankle pumps, should be performed at least every hour "
+        "whenever you are awake.\n\nStart in the recovery room."
+    )
+    record = {
+        "label": 1, "document": "doc", "document_id": "doc", "version_id": "v1",
+        "segment": 1, "source_path": "handbook.pdf",
+        "location": {"char_start": 0, "char_end": len(text)}, "text": text,
+    }
+    record = synthesis.add_activity_context([record])[0]
+    record = synthesis.add_activity_quote_options([record])[0]
+    option = next(
+        option for option in record["activity_quote_options"]
+        if "ankle pumps" in option["text"].casefold()
+    )
+    response = json.dumps({
+        "status": "findings",
+        "findings": [{
+            "timing": "at least every hour",
+            "activity": "Perform ankle pumps",
+            "quote_id": option["quote_id"],
+        }],
+    })
+
+    shower_text = "Post-operative care\nYou may shower after 72 hours."
+    shower_record = {
+        "label": 2, "document": "doc", "document_id": "doc", "version_id": "v1",
+        "segment": 1, "source_path": "handbook.pdf",
+        "location": {"char_start": 1000, "char_end": 1000 + len(shower_text)},
+        "text": shower_text,
+    }
+    shower_record = synthesis.add_activity_context([shower_record])[0]
+    shower_record = synthesis.add_activity_quote_options([shower_record])[0]
+    shower_option = shower_record["activity_quote_options"][0]
+    shower_response = json.dumps({
+        "status": "findings",
+        "findings": [{
+            "timing": "after 72 hours",
+            "activity": "Shower",
+            "quote_id": shower_option["quote_id"],
+        }],
+    })
+    parsed = synthesis.parse_activity_batch(response, {1: record}, 24000)
+    parsed_shower = synthesis.parse_activity_batch(
+        shower_response, {2: shower_record}, 24000,
+    )
+    rendered, activities = synthesis.render_activity_timeline(
+        [parsed, parsed_shower], {1: record, 2: shower_record}, scheduled_only=True,
+    )
+
+    assert activities[0]["activity"] == "Perform ankle pumps"
+    assert activities[0]["timing"] == "every hour"
+    assert activities[1]["activity"] == "Shower"
+    assert (
+        "1. Perform ankle pumps — Timing: every hour, starting in the recovery room."
+        in rendered
+    )
+    assert "2. Shower — Timing: after 72 hours." in rendered
+
+
+def test_scheduled_timeline_recovers_a_single_explicit_timed_action(documents):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Caring for your incision\n"
+        "You may shower (not bathe) after 72 hours, unless instructed by your surgeon."
+    )
+    identifier = library.ingest(path)
+    result = synthesis.synthesize(
+        library,
+        RunnableLambda(lambda _: AIMessage(content=json.dumps({
+            "status": "no_relevant_evidence", "findings": [],
+        }))),
+        "timeline", "List scheduled activities for pre- and post-operation",
+        [identifier],
+    )
+
+    assert "1. You may shower (not bathe) — Timing: after 72 hours." in result.answer
+    assert result.coverage["direct_timing_fallback_passages"] == 1
+
+
+@pytest.mark.parametrize(("model_activity", "model_timing"), [
+    ("Start exercise", "every hour"),
+    ("ankle pumps", "Not specified"),
+])
+def test_scheduled_timeline_recovers_an_hourly_recovery_room_exercise(
+    documents, model_activity, model_timing,
+):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Post-Operative Hip or Knee Replacement Exercises\n"
+        "The first exercise, ankle pumps, should be performed at  lease every hour "
+        "whenever you are awake.  Start in the recovery room.\n\n"
+        "During your hospital stay, at physical therapist will assist you in per forming "
+        "the following exercise."
+    )
+    identifier = library.ingest(path)
+
+    def omit_specific_exercise(prompt):
+        body = json.loads(
+            prompt.to_messages()[-1].content.split("Source passages (JSON):\n", 1)[1]
+        )
+        option = next((
+            option for record in body for option in record["quote_options"]
+            if "ankle pumps" in option["text"].casefold()
+        ), None)
+        if option is None:
+            response = {"status": "no_relevant_evidence", "findings": []}
+        else:
+            response = {
+                "status": "findings",
+                "findings": [{
+                    "timing": model_timing, "activity": model_activity,
+                    "quote_id": option["quote_id"],
+                }],
+            }
+        return AIMessage(content=json.dumps(response))
+
+    result = synthesis.synthesize(
+        library,
+        RunnableLambda(omit_specific_exercise),
+        "timeline", "List scheduled activities for pre- and post-operation",
+        [identifier],
+    )
+
+    assert "1. Perform ankle pumps — Timing: every hour, starting in the recovery room." in result.answer
+    assert "Start — Timing" not in result.answer
+    assert result.coverage["direct_timing_fallback_passages"] == 1
+
+
+def test_synthesis_checkpoints_nonempty_parser_results_with_no_relevant_status(
+    documents, sync_ollama_transport,
+):
+    from langchain_core.prompts import ChatPromptTemplate
+
+    library, _ = documents
+    response = AIMessage(content=json.dumps({
+        "status": "no_relevant_evidence", "findings": [{"quote_id": 1}],
+    }))
+    invoke = Mock(return_value=response)
+    model = RunnableLambda(invoke)
+    prompt = ChatPromptTemplate.from_messages([("human", "{question}")]).invoke({
+        "question": "Find the timed action.",
+    })
+
+    def parse(text):
+        body = json.loads(text)
+        return json.dumps({
+            "status": "findings" if body["findings"] else "no_relevant_evidence",
+            "findings": body["findings"],
+        })
+
+    run = synthesis.SynthesisRun(library, "timeline-profile", 60, 10)
+    stats = {"requests": 0, "last_no_relevant": 0}
+    arguments = {
+        "stage": "timeline", "batch": "1", "stats": stats,
+        "response_parser": parse, "cache_empty": False,
+    }
+
+    first = run.generate(model, prompt, {1}, 1000, **arguments)
+    second = run.generate(model, prompt, {1}, 1000, **arguments)
+
+    assert json.loads(first)["status"] == "findings"
+    assert second == first
+    assert invoke.call_count == 1
+    assert run.reused == 1
+    assert stats["no_relevant_results"] == 0
+
+
+def test_recurring_activity_keeps_its_relative_section_timing():
+    text = (
+        "Pre-operative checklist\nWhat to Do Three Weeks before Surgery:\n"
+        "Perform exercises twice a day."
+    )
+    record = {
+        "label": 1, "document": "doc", "document_id": "doc", "version_id": "v1",
+        "segment": 1, "source_path": "handbook.pdf",
+        "location": {"char_start": 0, "char_end": len(text)}, "text": text,
+    }
+    record = synthesis.add_activity_context([record])[0]
+    record = synthesis.add_activity_quote_options([record])[0]
+    option = next(
+        option for option in record["activity_quote_options"]
+        if "exercises twice a day" in option["text"].casefold()
+    )
+    response = json.dumps({
+        "status": "findings",
+        "findings": [{
+            "timing": "twice a day",
+            "activity": "Perform exercises twice a day",
+            "quote_id": option["quote_id"],
+        }],
+    })
+
+    parsed = synthesis.parse_activity_batch(response, {1: record}, 24000)
+    _, activities = synthesis.render_activity_timeline(
+        [parsed], {1: record}, scheduled_only=True,
+    )
+
+    assert activities[0]["timing"] == "Three Weeks before Surgery"
+    assert synthesis.activity_time_offset(
+        activities[0]["phase"], activities[0]["timing"],
+    ) == -21
+
+
+def test_timeline_pack_keeps_source_passages_independent():
+    records = [{
+        "label": label, "document": "doc", "text": f"Activity {label}.",
+        "activity_quote_options": [{"quote_id": label, "text": f"Activity {label}."}],
+    } for label in (1, 2)]
+
+    batches = synthesis.pack_activity_records(records, "List activities")
+
+    assert [[record["label"] for record in batch] for batch in batches] == [[1], [2]]
+
+
+def test_timeline_pack_caps_quote_options_per_model_request():
+    record = {
+        "label": 1, "document": "doc", "text": "Contact your insurer.",
+        "activity_timing_context": {
+            "label": 1, "quote": "Three weeks before surgery",
+            "timing": "Three weeks before surgery", "phase": "pre_operation",
+        },
+        "activity_quote_options": [
+            {"quote_id": index, "text": f"Contact your insurer about item {index}."}
+            for index in range(17)
+        ],
+    }
+
+    batches = synthesis.pack_activity_records([record], "List activities")
+
+    assert [len(batch[0]["activity_quote_options"]) for batch in batches] == [2] * 8 + [1]
+    assert [
+        option["quote_id"] for batch in batches for option in batch[0]["activity_quote_options"]
+    ] == list(range(17))
+
+
+def test_timeline_limits_directly_timed_quotes_to_two_per_request():
+    record = {
+        "label": 1, "document": "doc", "text": "Shower after 72 hours.",
+        "activity_quote_options": [
+            {"quote_id": index, "text": f"Shower after 72 hours, option {index}."}
+            for index in range(5)
+        ],
+    }
+
+    batches = synthesis.pack_activity_records([record], "List activities")
+
+    assert [len(batch[0]["activity_quote_options"]) for batch in batches] == [2, 2, 1]
+
+
+def test_timeline_splits_contextual_passages_with_multiple_direct_timings():
+    record = {
+        "label": 1, "document": "doc", "text": "Several tasks at different times.",
+        "activity_timing_context": {
+            "label": 1, "quote": "Pre-operative checklist",
+            "timing": "Three weeks before surgery", "phase": "pre_operation",
+        },
+        "activity_quote_options": [
+            {"quote_id": index, "text": f"Contact the clinic {index} days before surgery."}
+            for index in range(5)
+        ],
+    }
+
+    batches = synthesis.pack_activity_records([record], "List activities")
+
+    assert [len(batch[0]["activity_quote_options"]) for batch in batches] == [2, 2, 1]
+
+
+def test_timeline_accepts_context_from_an_earlier_batch_of_the_same_version(documents):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Pre-operative checklist\nThree weeks before surgery\n"
+        + " ".join(f"Background item {index}." for index in range(150))
+        + "\nContact your insurer."
+    )
+    library.ingest(path)
+    calls = []
+
+    def extract(prompt):
+        records = json.loads(
+            prompt.to_messages()[-1].content.split("Source passages (JSON):\n", 1)[1]
+        )
+        calls.append(records)
+        options = [option for record in records for option in record["quote_options"]]
+        activity_quote = next(
+            (option for option in options if "Contact your insurer." in option["text"]), None,
+        )
+        if activity_quote is None:
+            response = {"status": "no_relevant_evidence", "findings": []}
+        else:
+            response = {
+                "status": "findings", "findings": [{
+                    "timing": "Three weeks before surgery",
+                    "activity": "Contact your insurer", "quote_id": activity_quote["quote_id"],
+                }],
+            }
+        return AIMessage(content=json.dumps(response))
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(extract), "timeline",
+        "List pre-operation activities in sequence", ids[:1],
+        max_prompt_bytes=8000, resume=False,
+    )
+
+    assert len(calls) == 1
+    assert "1. Contact your insurer" in result.answer
+    assert "Three weeks before surgery" in result.answer
+    assert result.coverage["activity_count"] == 1
+    assert {item["label"] for item in result.items[0]["evidence"]} == {1, 2}
+
+
+def test_timeline_processes_passages_independently_and_resumes_findings(
+    documents, monkeypatch, sync_ollama_transport,
+):
+    from chatbot_tech_doc import get_llm
+
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Background. " * 125 + "\n\n"
+        "Morning of Surgery\nCheck in at reception."
+    )
+    library.ingest(path)
+    client = get_llm("qwen3.5:4b")
+    empty = {"status": "no_relevant_evidence", "findings": []}
+
+    def chat_response(**kwargs):
+        body = kwargs["messages"][-1]["content"]
+        records = json.loads(body.split("Source passages (JSON):\n", 1)[1])
+        options = [option for record in records for option in record["quote_options"]]
+
+        def find_id(phrase):
+            return next((option["quote_id"] for option in options
+                         if phrase.casefold() in option["text"].casefold()), None)
+
+        pre_id = find_id("Check in at reception")
+        corrective = "Corrective retry" in kwargs["messages"][0]["content"]
+        if corrective and (len(records) > 1 or pre_id is None):
+            response = empty
+        elif len(records) > 1:
+            response = {
+                "status": "findings", "findings": [{
+                    "timing": "Not specified",
+                    "activity": "Invalid candidate", "quote_id": 999999,
+                }],
+            }
+        elif pre_id is not None:
+            response = {
+                "status": "findings", "findings": [{
+                    "timing": "Morning of Surgery",
+                    "activity": "Check in at reception", "quote_id": pre_id,
+                }],
+            }
+        else:
+            response = empty
+        return iter([{
+            "model": client.model,
+            "message": {"role": "assistant", "content": json.dumps(response)},
+            "done": True, "done_reason": "stop",
+        }])
+
+    chat = Mock(side_effect=chat_response)
+    monkeypatch.setattr(client._client, "chat", chat)
+    args = (library, client, "timeline", "List pre- and post-operation activities in sequence", ids[:1])
+
+    result = synthesis.synthesize(*args)
+    assert result.coverage["model_requests"] == 1
+    assert result.coverage["activity_count"] == 1
+    assert "1. Check in at reception" in result.answer
+    assert any("Morning of Surgery" in source["quote"]
+               for source in result.items[0]["evidence"])
+
+    resumed = synthesis.synthesize(*args)
+    assert resumed.answer == result.answer
+    assert resumed.coverage["reused_checkpoints"] >= 1
+    assert resumed.coverage["model_requests"] == 0
+
+
+def test_timeline_splits_oversized_quote_options_before_model_request(documents):
+    library, ids = documents
+    path = Path(library.snapshots(ids[:1])[0].source_path)
+    path.write_text(
+        "Post-operative care\nAfter surgery, walk with assistance.\n"
+        + "\n".join(
+            f"Contact your care team about preparation item {index}."
+            for index in range(10)
+        )
+    )
+    library.ingest(path)
+    calls = []
+
+    def extract(prompt):
+        body = prompt.to_messages()[-1].content
+        records = json.loads(body.split("Source passages (JSON):\n", 1)[1])
+        calls.append(records)
+        options = [option for record in records for option in record["quote_options"]]
+        activity_quote = next(
+            (option for option in options if "walk with assistance" in option["text"]), None,
+        )
+        response = ({"status": "no_relevant_evidence", "findings": []}
+                    if activity_quote is None else {
+                        "status": "findings", "findings": [{
+                            "timing": "After surgery", "activity": "Walk with assistance",
+                            "quote_id": activity_quote["quote_id"],
+                        }],
+                    })
+        return AIMessage(content=json.dumps(response))
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(extract), "timeline",
+        "List post-operation activities in sequence", ids[:1],
+        max_prompt_bytes=2000, resume=False,
+    )
+
+    assert len(calls) > 1
+    assert "1. Walk with assistance — Timing: After surgery." in result.answer
+    assert result.coverage["unvalidated_activity_passages"] == 0
+
+
 def test_synthesis_prompt_capture_is_opt_in(documents):
     library, ids = documents
     stream = io.StringIO()
@@ -235,6 +1425,35 @@ def test_enumeration_keeps_each_item_and_reads_all_extracted_text(documents):
     assert not result.coverage["semantic_relevance_verified"]
 
 
+def test_enumeration_recovers_from_truncated_multi_record_batches(documents):
+    library, ids = documents
+    source = Path(library.snapshots([ids[0]])[0].source_path)
+    source.write_text(" ".join(
+        f"Charge {number} is ${number * 10}.00. " + "General lease provisions apply. " * 12
+        for number in range(1, 7)
+    ))
+    library.ingest(source)
+    calls = []
+
+    def enumerate_or_truncate(prompt):
+        records = json.loads(prompt.to_messages()[-1].content.split("(JSON):\n", 1)[1])
+        calls.append(len(records))
+        if len(records) > 1:
+            return AIMessage(content="{", response_metadata={"done_reason": "length"})
+        return inventory_message(records, ("Supported charge",))
+
+    result = synthesis.synthesize(
+        library, RunnableLambda(enumerate_or_truncate), "enumerate",
+        "What are the costs mentioned?", [ids[0]],
+    )
+
+    assert len(calls) > 2
+    assert 1 in calls
+    assert result.coverage["all_extracted_text_processed"]
+    assert result.coverage["model_generated_matches_may_be_incomplete"]
+    assert result.coverage["input_batches"] == 1
+
+
 def test_enumeration_no_match_is_not_reported_as_document_absence(documents):
     library, ids = documents
 
@@ -248,10 +1467,15 @@ def test_enumeration_no_match_is_not_reported_as_document_absence(documents):
     )
 
     assert "No matching items were identified" in result.answer
+    assert f"for {Path(library.snapshots([ids[0]])[0].source_path).name};" in result.answer
+    assert ids[0] not in result.answer
     assert "not proof of absence from the original" in result.answer
     assert result.evidence == []
     assert result.coverage["no_relevant_input_batches"] == 1
     assert result.coverage["no_relevant_document_ids"] == ids[:1]
+    assert result.coverage["inventory_item_count"] == 0
+    assert (result.coverage["thinking"], result.coverage["thinking_rule"]) == (
+        "off", "Item reviews always run with thinking off.")
 
 
 def test_amenity_enumeration_filters_model_items_through_explicit_source_language(documents):
@@ -366,7 +1590,7 @@ def test_enumeration_splits_truncated_batch_and_preserves_citations(documents, m
         "quality": {key: snapshot.extraction[key] for key in ("status", "issues", "ocr_used")},
         "latest_attempt_status": snapshot.latest_attempt_status,
     } for label in range(1, 5)]
-    monkeypatch.setattr(synthesis, "records_for", lambda _snapshots: records)
+    monkeypatch.setattr(synthesis, "records_for", lambda _snapshots, **kwargs: records)
     model = Mock()
 
     def respond(prompt):
@@ -380,8 +1604,8 @@ def test_enumeration_splits_truncated_batch_and_preserves_citations(documents, m
         library, RunnableLambda(model), "enumerate", "List every amenity", [ids[0]],
     )
 
-    assert model.call_count == 3
-    assert result.coverage["model_requests"] == 3
+    assert model.call_count == 4
+    assert result.coverage["model_requests"] == 4
     for label in range(1, 5):
         assert f"[{label}]" in result.answer
     assert "batch split after truncated output" in caplog.text
@@ -393,12 +1617,12 @@ def test_enumeration_single_passage_truncation_fails_once(documents):
         content="", response_metadata={"done_reason": "length"},
     ))
 
-    with pytest.raises(DocumentQueryError, match="single source passage"):
+    with pytest.raises(DocumentQueryError, match="small source passage"):
         synthesis.synthesize(
             library, RunnableLambda(model), "enumerate", "List every amenity", [ids[0]],
         )
 
-    assert model.call_count == 1
+    assert model.call_count == 2
 
 
 def test_enumeration_rejects_hidden_reasoning_without_retry_or_checkpoint(
@@ -859,6 +2083,7 @@ def test_deepseek_summary_final_retry_keeps_larger_budget_for_all_validation_fai
     ]
     assert all(call.kwargs["think"] is True for call in chat.call_args_list)
     assert result.coverage["model_reasoning_responses"] == 2
+    assert (result.coverage["model"], result.coverage["thinking"]) == ("deepseek-r1:8b", "on")
     assert "SECRET" not in result.answer and "SECRET" not in caplog.text
     assert client.num_predict == configured_budget
 
@@ -890,7 +2115,7 @@ def test_enumeration_does_not_use_summary_output_limit(documents, monkeypatch):
         dict(original_records[0], label=index, text=f"Amenity {index}")
         for index in range(1, 17)
     ]
-    monkeypatch.setattr(synthesis, "records_for", lambda _: records)
+    monkeypatch.setattr(synthesis, "records_for", lambda _, **kwargs: records)
     monkeypatch.setattr(
         synthesis, "pack", lambda records, *_: [[record] for record in records],
     )
@@ -898,7 +2123,7 @@ def test_enumeration_does_not_use_summary_output_limit(documents, monkeypatch):
     def respond(prompt):
         record = json.loads(prompt.to_messages()[-1].content.split("(JSON):\n", 1)[1])[0]
         return inventory_message([record], [
-            f"Item {record['label']}-{index}: " + "x" * 300 for index in range(3)
+            f"Item {record['label']}-{index}: " + "x" * 120 for index in range(8)
         ])
 
     result = synthesis.synthesize(
@@ -1254,6 +2479,55 @@ def test_invalid_checkpoint_is_explicit(documents):
     with pytest.raises(DocumentQueryError, match="checkpoint is invalid"):
         run.generate(RunnableLambda(responding), prompt, {1}, 1800,
                      stage="input", batch=1, stats={"requests": 0})
+
+
+def test_invalid_activity_checkpoint_is_regenerated(documents):
+    library, _ = documents
+    run = synthesis.SynthesisRun(library, "profile", 600, 80)
+    prompt = synthesis.prompt_for(
+        "timeline", "List scheduled activities", "input",
+        [{"label": 1, "text": "Stop smoking 30 days before surgery."}],
+    )
+    schema = synthesis.activity_schema({
+        1: {"activity_quote_options": [{"quote_id": 1}]},
+    })
+    valid = {
+        "status": "findings",
+        "findings": [{"timing": "30 days before", "activity": "Stop smoking", "quote_id": 1}],
+    }
+
+    def parse_activity(text):
+        response = json.loads(text)
+        if response["findings"] and response["findings"][0]["timing"] == "invalid":
+            raise SynthesisValidationError("invalid_activity_timing")
+        return text
+
+    model = Mock(return_value=AIMessage(content=json.dumps(valid)))
+    run.generate(
+        RunnableLambda(model), prompt, {1}, 1800, stage="timeline", batch=1,
+        stats={"requests": 0}, schema=schema, response_parser=parse_activity,
+    )
+    with library.connect() as connection:
+        connection.execute(
+            "UPDATE synthesis_checkpoints SET text=?",
+            (json.dumps({
+                "status": "findings",
+                "findings": [{
+                    "timing": "invalid", "activity": "Stop smoking", "quote_id": 1,
+                }],
+            }),),
+        )
+
+    stats = {"requests": 0}
+    result = run.generate(
+        RunnableLambda(model), prompt, {1}, 1800, stage="timeline", batch=1,
+        stats=stats, schema=schema, response_parser=parse_activity,
+    )
+
+    assert json.loads(result) == valid
+    assert stats["requests"] == 1
+    assert run.reused == 0
+    assert model.call_count == 2
 
 
 def test_legacy_oversized_checkpoint_is_regenerated(documents):

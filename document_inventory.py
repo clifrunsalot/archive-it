@@ -13,10 +13,10 @@ INVENTORY_SCHEMA = {
         "findings": {"type": "array", "maxItems": 16, "items": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "minLength": 1, "maxLength": 350},
-                "conditions": {"type": "string", "maxLength": 350},
+                "text": {"type": "string", "minLength": 1, "maxLength": 140},
+                "conditions": {"type": "string", "maxLength": 180},
                 "assessment": {"type": "string", "enum": ["established", "ambiguous"]},
-                "uncertainty": {"type": "string", "maxLength": 350},
+                "uncertainty": {"type": "string", "maxLength": 180},
                 "evidence": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
                     "type": "object",
                     "properties": {
@@ -35,7 +35,7 @@ INVENTORY_SCHEMA = {
 }
 
 
-def inventory_schema(sources: dict[int, dict]) -> dict:
+def inventory_schema(sources: dict[int, dict], *, include_lines: bool = False) -> dict:
     """Constrain quote selection to source text, rather than free-form copying."""
     schema = deepcopy(INVENTORY_SCHEMA)
     properties = schema["properties"]["findings"]["items"]["properties"]
@@ -47,6 +47,7 @@ def inventory_schema(sources: dict[int, dict]) -> dict:
         ), len(text)]
         quotes = list(dict.fromkeys([
             text, *(text[start:end] for start, end in zip(boundaries, boundaries[1:])),
+            *(line.strip() for line in (text.splitlines() if include_lines else ())),
         ]))
         choices.append({
             "properties": {
@@ -59,7 +60,9 @@ def inventory_schema(sources: dict[int, dict]) -> dict:
     return schema
 
 
-def parse_inventory(text: str, sources: dict[int, dict], max_chars: int) -> str:
+def parse_inventory(
+    text: str, sources: dict[int, dict], max_chars: int, *, max_findings: int = 16,
+) -> str:
     """Validate the complete batch before it can be displayed or checkpointed."""
     if len(text) > max_chars:
         raise SynthesisValidationError("output_size_limit")
@@ -71,7 +74,7 @@ def parse_inventory(text: str, sources: dict[int, dict], max_chars: int) -> str:
         raise SynthesisValidationError("invalid_schema")
     status, findings = value["status"], value["findings"]
     if (status not in ("findings", "no_relevant_evidence")
-            or not isinstance(findings, list) or len(findings) > 16):
+            or not isinstance(findings, list) or len(findings) > max_findings):
         raise SynthesisValidationError("invalid_schema")
     if (status == "findings") != bool(findings):
         raise SynthesisValidationError("inconsistent_findings_status")
@@ -82,7 +85,8 @@ def parse_inventory(text: str, sources: dict[int, dict], max_chars: int) -> str:
             raise SynthesisValidationError("invalid_schema")
         for key in ("text", "conditions", "uncertainty"):
             body = finding[key]
-            if (not isinstance(body, str) or len(body) > 350
+            limit = 140 if key == "text" else 180
+            if (not isinstance(body, str) or len(body) > limit
                     or (key == "text" and not body.strip())
                     or re.search(r"[\r\n]|\[\d+\]", body)):
                 raise SynthesisValidationError("invalid_finding_text")

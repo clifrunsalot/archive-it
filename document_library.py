@@ -25,7 +25,7 @@ from pypdf.errors import PyPdfError
 from ollama import ResponseError
 
 from app_logging import LOGGER, configure_logging, log_failure
-from document_ocr import LocalExtractionError, engine_version, extract_local
+from document_ocr import LocalExtractionError, engine_version, extract_local, extraction_options
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATABASE = PROJECT_DIR / "data/document_library/catalogue.sqlite3"
@@ -139,7 +139,8 @@ def repeated_lines_across_pages(segments: list[Segment]) -> bool:
     return False
 
 
-def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = False) -> Extraction:
+def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = False,
+                     ocr_options: dict | None = None, cache_database: Path | None = None) -> Extraction:
     segments: list[Segment] = []
     issues: list[str] = []
     total_chars = 0
@@ -184,8 +185,10 @@ def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = Fals
             stream = page.get_contents()
             if stream is not None and len(stream.get_data()) > MAX_EXPANDED_BYTES:
                 raise ExtractionError("pdf_page_content_limit")
-            text = page.extract_text() or ""
-            if not text.strip():
+            text = (page.extract_text(extraction_mode="layout") if ocr_options is not None
+                    else page.extract_text()) or ""
+            if (not text.strip() or "\ufffd" in text
+                    or ocr_options is not None and len(text.strip()) < ocr_options["min_native_chars"]):
                 missing_text = True
             if total_chars + len(text) > MAX_TEXT_CHARS:
                 native_overflow = True
@@ -195,7 +198,9 @@ def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = Fals
         if repeated or missing_text or native_overflow:
             LOGGER.info("PDF page-bounded extraction requested repeated_text=%s missing_text=%s "
                         "native_text_limit=%s", repeated, missing_text, native_overflow)
-            repaired = extract_local(data, suffix, native_pdf=True)
+            repaired = (extract_local(data, suffix, native_pdf=True, options=ocr_options,
+                                      cache_database=cache_database) if ocr_options is not None
+                        else extract_local(data, suffix, native_pdf=True))
             if len(repaired["pages"]) != len(reader.pages):
                 raise ExtractionError("pdf_page_count_mismatch")
             segments.clear()
@@ -206,7 +211,7 @@ def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = Fals
                 location: dict[str, str | int] = {"page": number}
                 if extracted["ocr"]:
                     ocr_used = True
-                    location["method"] = "ocr_tesseract_eng"
+                    location["method"] = "ocr_tesseract_" + (ocr_options["language"] if ocr_options else "eng")
                 add(extracted["text"], location, "page")
             if repeated or native_overflow:
                 issues.append("pdf_page_bounds_reextracted")
@@ -217,8 +222,12 @@ def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = Fals
             issues.append("pdf_repeated_page_lines_requires_review")
         issues.append("pdf_layout_and_tables_not_verified")
     elif suffix in IMAGE_FORMATS:
-        result = extract_local(data, suffix)
-        add(result["pages"][0]["text"], {"image": 1, "method": "ocr_tesseract_eng"}, "image")
+        result = (extract_local(data, suffix, options=ocr_options, cache_database=cache_database)
+                  if ocr_options is not None else extract_local(data, suffix))
+        for number, page in enumerate(result["pages"], 1):
+            add(page["text"], {"image": number, "page": number,
+                              "method": "ocr_tesseract_" + (ocr_options["language"] if ocr_options else "eng")},
+                "image")
         ocr_used = True
     elif suffix == ".docx":
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -285,7 +294,8 @@ def extract_document(data: bytes, suffix: str, *, allow_visual_only: bool = Fals
     return Extraction(segments, issues, status, ocr_used)
 
 
-def safely_extract(data: bytes, suffix: str, *, allow_visual_only: bool = False) -> Extraction:
+def safely_extract(data: bytes, suffix: str, *, allow_visual_only: bool = False,
+                   ocr_options: dict | None = None, cache_database: Path | None = None) -> Extraction:
     # Library parser warnings may quote document text. Count them, never log them.
     parser_logger = logging.getLogger("pypdf")
     counter = ParserWarnings()
@@ -296,8 +306,9 @@ def safely_extract(data: bytes, suffix: str, *, allow_visual_only: bool = False)
     LOGGER.debug("Document extraction started")
     try:
         with warnings.catch_warnings(record=True) as caught:
-            result = (extract_document(data, suffix, allow_visual_only=True) if allow_visual_only
-                      else extract_document(data, suffix))
+            kwargs = {"ocr_options": ocr_options, "cache_database": cache_database} if ocr_options is not None else {}
+            result = (extract_document(data, suffix, allow_visual_only=True, **kwargs) if allow_visual_only
+                      else extract_document(data, suffix, **kwargs))
         result.issues.extend(code for code in counter.counts if code not in result.issues)
         if caught and "parser_diagnostics_require_review" not in result.issues:
             result.issues.append("parser_diagnostics_require_review")
@@ -351,7 +362,8 @@ class DocumentLibrary:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
-    def ingest(self, path: Path, *, allow_visual_only: bool = False) -> str:
+    def ingest(self, path: Path, *, allow_visual_only: bool = False,
+               ocr_options: dict | None = None) -> str:
         started = perf_counter()
         source = path.resolve()
         document_id = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
@@ -370,6 +382,9 @@ class DocumentLibrary:
                 raise ExtractionError("file_size_limit")
             fingerprint = hashlib.sha256(data).hexdigest()
             extractor = extractor_version(suffix)
+            if ocr_options is not None and (suffix == ".pdf" or suffix in IMAGE_FORMATS):
+                extractor += ":settings-" + hashlib.sha256(
+                    json.dumps(extraction_options(ocr_options), sort_keys=True).encode()).hexdigest()
             visual_only = allow_visual_only and (suffix == ".pdf" or suffix in IMAGE_FORMATS)
             if visual_only:
                 extractor += ":visual-only-enabled"
@@ -388,8 +403,9 @@ class DocumentLibrary:
                     LOGGER.debug("Document ingestion finished document_id=%s elapsed_ms=%.2f",
                                  document_id, (perf_counter() - started) * 1000)
                     return document_id
-            extraction = (safely_extract(data, suffix, allow_visual_only=True) if visual_only
-                          else safely_extract(data, suffix))
+            kwargs = {"ocr_options": ocr_options, "cache_database": self.database} if ocr_options is not None else {}
+            extraction = (safely_extract(data, suffix, allow_visual_only=True, **kwargs) if visual_only
+                          else safely_extract(data, suffix, **kwargs))
         except (ExtractionError, LocalExtractionError, OSError, PyPdfError, zipfile.BadZipFile,
                 XMLSyntaxError, InvalidXmlError, KeyError, ValueError) as error:
             reason = str(error) if isinstance(error, (ExtractionError, LocalExtractionError)) \

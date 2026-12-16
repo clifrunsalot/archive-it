@@ -63,6 +63,33 @@ def test_factual_plan_uses_original_question_if_model_omits_search_intent(sessio
     assert result.search_question == "What is the monthly rent?"
 
 
+@pytest.mark.parametrize("question", [
+    "What are the costs mentioned in the lease?",
+    "What fees and charges does the lease require?",
+])
+def test_broad_cost_questions_route_to_full_document_review(session, question):
+    service, planner, _, _ = session
+    planner.return_value = plan_message(
+        intent="extract_fact", search_question=question,
+    )
+
+    plan = service.plan(question)
+
+    assert plan.intent == "enumerate"
+    assert plan.search_question == question
+
+
+def test_cost_inventory_question_expands_using_archive_terms():
+    from document_query import expand_inventory_question
+    from document_settings import defaults
+
+    question = "What are the costs mentioned in the lease?"
+    expanded = expand_inventory_question(question, defaults())
+
+    assert expanded.startswith(question)
+    assert "rent, fee, deposit, charge" in expanded
+
+
 def test_prepared_notes_are_opt_in_and_keep_focused_answer_path(session, monkeypatch):
     from document_synthesis import records_for
 
@@ -351,10 +378,13 @@ def test_enumeration_routes_to_all_passage_synthesis_without_search(session, mon
 
     assert "Swimming pool [1]" in result
     assert "Fitness room [1]" in result
-    synthesize.assert_called_once_with(
+    assert synthesize.call_args.args == (
         service.search.library, service.model, "enumerate", "List all amenities", [identifier],
-        log_prompts=False,
     )
+    assert synthesize.call_args.kwargs == {
+        "log_prompts": False, "max_seconds": 600, "max_calls": 80,
+        "max_prompt_bytes": 6000, "max_batches": 128, "max_documents": 4,
+    }
     service.search.embedding.embed_query.assert_not_called()
     answer.assert_not_called()
 
@@ -374,6 +404,29 @@ def test_enumeration_model_is_independent_from_answer_model(session, monkeypatch
     answer.assert_not_called()
 
 
+def test_timeline_uses_configured_preparation_temperature(session, monkeypatch):
+    import document_synthesis
+    from document_settings import defaults
+
+    service, planner, _, _ = session
+    config = defaults()
+    config["tasks"]["preparation"]["temperature"] = 0.25
+    service.search.processing_config = config
+    synthesize = Mock(return_value=AnswerResult("Pre-operation\n\nPost-operation", [], {}))
+    monkeypatch.setattr(document_synthesis, "synthesize", synthesize)
+    planner.return_value = plan_message(intent="summarize")
+
+    service.execute(
+        "generate a list of scheduled activities for pre- and post- operation. "
+        "order by sequence number. instead of making paragraphs, convert them into "
+        "a numbered list: one for pre-operation and one for post-operation. "
+        "Under pre-operation, number each activity in chronological order. "
+        "Do the same for the post-operation."
+    )
+
+    assert synthesize.call_args.kwargs["temperature"] == 0.25
+
+
 @pytest.mark.parametrize("question", [
     "list every amenity in the lease", "List all amenities in this document",
     "Enumerate each renewal condition",
@@ -386,8 +439,91 @@ def test_explicit_item_inventory_overrides_search_misclassification(session, que
     assert plan.search_question == question
 
 
+@pytest.mark.parametrize(("question", "expected"), [
+    ("List pre- and post-operation activities in chronological order with sequence numbers.", "timeline"),
+    ("List all the steps to renew the lease", "summarize"),
+    ("Give a step-by-step timeline of the move-out process", "summarize"),
+    ("Generate a list of scheduled activities for pre- and post-operation. Include sequence.",
+     "timeline"),
+])
+def test_ordered_requests_route_to_document_wide_review(session, question, expected):
+    service, planner, _, _ = session
+    planner.return_value = plan_message(intent="extract_fact", search_question="activities")
+
+    plan = service.plan(question)
+
+    assert plan.intent == expected
+    assert plan.search_question == question
+
+
+@pytest.mark.parametrize("scope_clause", ["", " Only use versions published before 2024."])
+def test_explicit_pre_post_activity_format_uses_structured_timeline(
+    session, monkeypatch, scope_clause,
+):
+    import document_synthesis
+
+    service, planner, _, identifier = session
+    question = (
+        "generate a list of scheduled activities for pre- and post- operation. "
+        "order by sequence number. instead of making paragraphs, convert them into a numbered list: "
+        "one for pre-operation and one for post-operation. Under pre-operation, number each "
+        "activity in chronological order. Do the same for the post-operation."
+        + scope_clause
+    )
+    planner.return_value = plan_message(
+        intent="summarize",
+        search_question="List scheduled activities before and after the operation",
+        filters=["versions published before 2024"] if scope_clause else [
+            "pre-operation", "post-operation", "chronological sequence",
+        ],
+    )
+    synthesize = Mock(return_value=AnswerResult("Scheduled activities [1]", [], {}))
+    monkeypatch.setattr(document_synthesis, "synthesize", synthesize)
+
+    result = service.execute(question)
+
+    if scope_clause:
+        assert "no query was executed" in result
+        planner.assert_called_once()
+        synthesize.assert_not_called()
+    else:
+        assert "Scheduled activities [1]" in result
+        planner.assert_not_called()
+        assert synthesize.call_args.args[2:] == ("timeline", question, [identifier])
+
+
+def test_ordered_question_uses_full_document_synthesis_not_focused_retrieval(
+    session, monkeypatch,
+):
+    import document_synthesis
+
+    service, planner, answer, identifier = session
+    question = "Generate a list of scheduled activities for pre- and post-operation. Include sequence."
+    planner.return_value = plan_message(intent="summarize", search_question=question)
+    synthesis = Mock(return_value=AnswerResult("Scheduled activities [1]", [], {}))
+    monkeypatch.setattr(document_synthesis, "synthesize", synthesis)
+
+    service.execute(question)
+
+    assert synthesis.call_args.args == (
+        service.search.library, service.model, "timeline", question, [identifier],
+    )
+    service.search.embedding.embed_query.assert_not_called()
+    answer.assert_not_called()
+
+
+@pytest.mark.parametrize("question", [
+    "List all amenities in order to compare them",
+    "List all fees in chronological order",
+])
+def test_unordered_or_cost_inventories_stay_item_reviews(session, question):
+    service, planner, _, _ = session
+    planner.return_value = plan_message(intent="enumerate", search_question="items")
+
+    assert service.plan(question).intent == "enumerate"
+
+
 @pytest.mark.parametrize("intent,question", [
-    ("search", "List all matching passages about amenities"),
     ("aggregate", "List all amenities and calculate their total fees"),
     ("advice", "List every legal action I should take"),
     ("clarify", "List every undefined category"),

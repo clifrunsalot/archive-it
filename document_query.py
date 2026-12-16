@@ -31,12 +31,48 @@ from document_progress import model_name, report_progress
 
 Presentation = Literal["prose", "list", "ascii_table", "csv"]
 FORMATS = ("prose", "list", "ascii_table", "csv")
+BROAD_INVENTORY_CATEGORY = re.compile(
+    r"\b(?:costs|fees|charges|expenses|obligations)\b",
+    re.IGNORECASE,
+)
+COST_INVENTORY_CATEGORY = re.compile(r"\b(?:costs|fees|charges|expenses)\b", re.IGNORECASE)
+# Ordered or procedural requests need narrative context; the item filter drops unlabelled steps.
+ORDERED_REQUEST = re.compile(
+    r"\b(?:chronolog\w*|numbered\s+list|number\s+each|"
+    r"in\s+(?:the\s+)?order\b(?!\s+to\b)|in\s+sequence|"
+    r"include(?:d|s)?\s+(?:the\s+)?sequence(?:\s+numbers?)?|sequence\s+numbers?|"
+    r"sequential(?:ly)?|timeline|step[-\s]by[-\s]step|steps)\b",
+    re.IGNORECASE,
+)
+ACTIVITY_REQUEST = re.compile(r"\b(?:activit(?:y|ies)|scheduled\s+events?)\b", re.IGNORECASE)
+PHASE_WORD = re.compile(r"\b(pre|post)(?:[- ]?(?:operative|operation|op))?\b", re.IGNORECASE)
+# Only bypass planning when the entire request consists of the activity topic and formatting.
+UNSCOPED_ACTIVITY_TIMELINE = re.compile(r"""
+    (?:\#{1,6}\s+)?
+    (?:list|(?:generate|make|create)\s+a\s+list\s+of)\s+
+    (?:the\s+)?(?:scheduled\s+)?activities\s+for\s+
+    pre\s*-?\s+and\s+post[-\s]+(?:operation|surgery)
+    (?:\s*[.;]\s*
+        (?:
+            (?:order|sort)\s+by\s+sequence\s+numbers?
+          | include\s+(?:the\s+)?sequence(?:\s+numbers?)?
+          | (?:instead\s+of\s+making\s+paragraphs,\s*)?
+            convert\s+them\s+into\s+a\s+numbered\s+list:
+            \s*one\s+for\s+pre-operation\s+and\s+one\s+for\s+post-operation
+          | under\s+pre-operation,\s*number\s+each\s+activity\s+in\s+chronological\s+order
+          | do\s+the\s+same\s+for\s+the\s+post-operation
+        )
+    )+[.!?]?
+""", re.IGNORECASE | re.VERBOSE)
 INTENTS = (
     "search", "explain", "extract_fact", "summarize", "compare", "enumerate",
     "aggregate", "advice", "clarify", "reformat",
     "fact_query",
 )
-SUPPORTED = {"search", "explain", "extract_fact", "reformat", "summarize", "compare", "enumerate"}
+SUPPORTED = {
+    "search", "explain", "extract_fact", "reformat", "summarize", "compare",
+    "enumerate", "timeline",
+}
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -151,7 +187,21 @@ def expand_broad_terms_search(question: str, search_question: str) -> tuple[str,
     return answer_question, search_questions
 
 
-def get_planner(model: str = REWRITE_MODEL) -> Runnable:
+def expand_inventory_question(question: str, processing_config: dict | None) -> str:
+    if not COST_INVENTORY_CATEGORY.search(question) or not processing_config:
+        return question
+    terms = processing_config["validation"]["cost_terms"]
+    return (
+        f"{question.strip()} Include all relevant charges and obligations, including "
+        f"these configured cost terms: {', '.join(terms)}."
+    )
+
+
+def get_planner(model: str = REWRITE_MODEL, *, processing_config: dict | None = None) -> Runnable:
+    if processing_config is not None:
+        from document_settings import chat_options
+        return ChatOllama(model=model, format=PLAN_SCHEMA,
+                          **chat_options(processing_config, "planning"))
     return ChatOllama(
         model=model, base_url=OLLAMA_BASE_URL, reasoning=False, temperature=0.0,
         num_ctx=8192, num_predict=768, format=PLAN_SCHEMA,
@@ -278,10 +328,15 @@ class QuerySession:
     ) -> QueryPlan:
         if is_medical_model(self.model):
             verify_local_dependencies(self.model, self.planner, self.search.embedding)
-        report_progress(f"planning; active model={model_name(self.planner)}")
         question = validate_question(question, self.limit)
         if presentation is not None and presentation not in FORMATS:
             raise DocumentQueryError("Unknown presentation format.")
+        if self.document_ids and UNSCOPED_ACTIVITY_TIMELINE.fullmatch(question):
+            LOGGER.info("Explicit activity timeline planned from selection selected_documents=%d",
+                        len(self.document_ids))
+            return QueryPlan("timeline", question, self.document_ids[:],
+                             presentation or "prose", None, [])
+        report_progress(f"planning; active model={model_name(self.planner)}")
         snapshots = self.search.library.snapshots(self.document_ids)
         allowed = {snapshot.document_id for snapshot in snapshots}
         request = json.dumps({
@@ -358,6 +413,28 @@ class QuerySession:
                 )):
             plan.intent = "enumerate"
             plan.search_question = question.strip()
+        if (plan.intent in {"search", "explain", "extract_fact"}
+                and not plan.clarification and BROAD_INVENTORY_CATEGORY.search(question)):
+            plan.intent = "enumerate"
+            plan.search_question = question.strip()
+            LOGGER.info("Broad category question routed to whole-document inventory")
+        if (plan.intent in {"search", "explain", "extract_fact", "summarize", "enumerate"}
+                and not plan.clarification
+                and ORDERED_REQUEST.search(question)
+                and not BROAD_INVENTORY_CATEGORY.search(question)):
+            phases = {match.group(1).casefold() for match in PHASE_WORD.finditer(question)}
+            structured_activities = (
+                phases == {"pre", "post"}
+                and re.search(r"\b(?:operation|operative|surgery)\b", question, re.IGNORECASE)
+                and ACTIVITY_REQUEST.search(question)
+            )
+            plan.intent = "timeline" if structured_activities else "summarize"
+            plan.search_question = question.strip()
+            LOGGER.info(
+                "Ordered request routed to structured activity review"
+                if structured_activities else
+                "Ordered or step-by-step request routed to whole-document summary"
+            )
         LOGGER.info("Query planned intent=%s presentation=%s selected_documents=%d filters=%d",
                     plan.intent, plan.presentation, len(plan.document_ids or []), len(plan.filters))
         return plan
@@ -470,12 +547,28 @@ class QuerySession:
                 search_questions = [question.strip()]
             else:
                 search_questions = [question.strip(), *search_questions]
-        if plan.intent in ("summarize", "compare", "enumerate"):
+        if plan.intent in ("summarize", "compare", "enumerate", "timeline"):
             from document_synthesis import synthesize
             operation_model = self.enumeration_model if plan.intent == "enumerate" else self.model
+            config = self.search.processing_config
+            preparation = config["preparation"] if config else {}
+            timeline_temperature = (
+                config["tasks"]["preparation"]["temperature"]
+                if config and plan.intent == "timeline" else None
+            )
+            synthesis_options = {}
+            if timeline_temperature is not None:
+                synthesis_options["temperature"] = timeline_temperature
             result = synthesize(self.search.library, operation_model, plan.intent,
-                                plan.search_question, plan.document_ids,
-                                log_prompts=log_prompts)
+                                expand_inventory_question(plan.search_question, config)
+                                if plan.intent == "enumerate" else plan.search_question,
+                                plan.document_ids, log_prompts=log_prompts,
+                                max_seconds=preparation.get("max_seconds", 600),
+                                max_calls=preparation.get("max_calls", 80),
+                                max_prompt_bytes=config["search"]["prompt_bytes"] if config else 6000,
+                                max_batches=preparation.get("max_batches", 128),
+                                max_documents=preparation.get("max_documents", 4),
+                                **synthesis_options)
         elif plan.intent == "search":
             found = self.search.search_many(search_questions, plan.document_ids, limit=self.limit)
             evidence = [dict(record, label=index)
@@ -486,13 +579,21 @@ class QuerySession:
             )
         else:
             prepared = {}
+            prepared_notes_unavailable = False
             if use_prepared_notes:
                 if not plan.document_ids:
                     raise DocumentQueryError("Select documents explicitly to use prepared notes.")
                 from document_prepared import prepared_sources
-                prepared["prepared_sources"] = prepared_sources(
-                    self.search.library, self.search, self.prepared_note_model, answer_question, plan.document_ids,
-                )
+                try:
+                    prepared["prepared_sources"] = prepared_sources(
+                        self.search.library, self.search, self.prepared_note_model,
+                        answer_question, plan.document_ids,
+                    )
+                except DocumentQueryError as error:
+                    if "Prepared notes are missing or stale." not in str(error):
+                        raise
+                    LOGGER.warning("Saved notes unavailable for current document/settings; using focused search")
+                    prepared_notes_unavailable = True
             try:
                 result = self.search.answer(
                     answer_question, self.model, plan.document_ids,
@@ -519,6 +620,12 @@ class QuerySession:
                 )
                 result.coverage["model_requests"] = result.coverage.get("model_requests", 0) + 2
                 result.coverage["answer_model_fallback"] = model_name(fallback_model)
+                result.coverage["thinking_rule"] = (
+                    "The Answer model failed validation, so the Preparation model answered "
+                    "using the Preparation task Thinking setting."
+                )
+            if prepared_notes_unavailable:
+                result.coverage["prepared_notes_unavailable"] = True
         self.previous_plan = plan
         self.previous_result = result
         self.document_ids = plan.document_ids

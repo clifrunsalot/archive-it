@@ -1,4 +1,5 @@
 import http.client
+import base64
 import json
 import threading
 from contextlib import closing
@@ -20,6 +21,7 @@ from document_library import DocumentLibrary, DocumentQueryError, Extraction, Se
 from document_processing import DocumentsNotReady
 from document_search import AnswerResult, DocumentSearch, index_profile
 from document_web import DocumentWebApp, LocalHTTPServer
+from web_auth import LocalWebAuth
 
 
 class LocalEmbeddings(Embeddings):
@@ -153,12 +155,16 @@ def test_prepared_visual_pages_are_reused_without_rendering_during_queries(repos
     monkeypatch.setattr(document_web, "render_pages", Mock(side_effect=AssertionError("must reuse prepared images")))
     process(repository, [identifier])
     monkeypatch.setattr(document_vision, "render_pages", Mock(side_effect=AssertionError("must not render in query")))
-    monkeypatch.setattr(document_vision_benchmark, "qualified_model", lambda _: ("gemma3:4b", 7))
+    monkeypatch.setattr(document_vision_benchmark, "qualified_model", lambda _, **kwargs: ("gemma3:4b", 7))
 
-    async def review(*args):
+    async def review(*args, **kwargs):
         return [{"answer": "Visible page.", "uncertainty": ""}]
 
     monkeypatch.setattr(document_vision, "review_images", review)
+    with closing(repository.library.connect()) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS processing_vision_qualification "
+                           "(id INTEGER PRIMARY KEY,total INTEGER)")
+        connection.execute("INSERT INTO processing_vision_qualification VALUES (1,17)")
     result = repository.execute(payload([identifier], "visual_review", pages=[1, 2]))
     assert result["coverage"]["pages_reviewed"] == [1, 2]
     repository.processing.save_page(version, 1, b"cached")
@@ -182,7 +188,7 @@ def test_image_without_ocr_text_is_visual_ready_but_not_text_ready(repository, t
     with pytest.raises(DocumentsNotReady):
         repository.execute(payload([identifier]))
     repository.processing.require_ready(repository.library.list_documents(),
-                                       index_profile(document_web.EMBEDDING_MODEL), visual=True)
+                                       repository.current_index_profile(), visual=True)
 
 
 def test_empty_text_cannot_publish_readiness(repository, tmp_path):
@@ -236,7 +242,8 @@ def test_http_readiness_blocker_is_actionable_without_starting_a_query(repositor
     source = tmp_path / "sample.txt"
     source.write_text("Original.")
     identifier = queue(repository, source)
-    server = LocalHTTPServer(0, repository)
+    password = "synthetic-local-passphrase"
+    server = LocalHTTPServer(0, repository, auth=LocalWebAuth.from_password(password))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -244,6 +251,9 @@ def test_http_readiness_blocker_is_actionable_without_starting_a_query(repositor
         connection.request("POST", "/api/query", json.dumps(payload([identifier])), {
             "Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json",
             "X-Archive-It-Request": "1",
+            "Authorization": "Basic " + base64.b64encode(
+                f"archive:{password}".encode()
+            ).decode(),
         })
         response = connection.getresponse()
         result = json.loads(response.read())
@@ -352,6 +362,7 @@ def test_automatic_processing_reports_missing_models_without_substituting(reposi
 
 
 def test_automatic_questions_report_missing_answer_model_without_executing(repository, tmp_path, monkeypatch):
+    repository.save_model_settings(document_web.CHAT_MODEL, document_web.REWRITE_MODEL)
     source = tmp_path / "sample.txt"
     source.write_text("Prepared content.")
     identifier = queue(repository, source)

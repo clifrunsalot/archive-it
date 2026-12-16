@@ -1,6 +1,7 @@
 """Qualify local visual models against labeled synthetic invoice fields."""
 
 import asyncio
+import math
 import io
 import re
 from contextlib import closing
@@ -13,6 +14,8 @@ from PIL import Image, ImageDraw, ImageFont
 from chatbot_tech_doc import OLLAMA_BASE_URL
 from document_library import DocumentLibrary, DocumentQueryError
 from document_vision import VisionResponseError, review_images
+from document_cancellation import check_cancelled
+from document_progress import report_progress
 
 SUITE = "synthetic-invoice-fields-v2"
 CANDIDATES = ("gemma3:4b", "qwen3.5:4b", "qwen3-vl:8b-instruct")
@@ -65,8 +68,8 @@ def amount_matches(answer: str, expected: str) -> bool:
     return bool(match and match.group(1) == expected)
 
 
-def installed_models() -> dict[str, str]:
-    client = Client(host=OLLAMA_BASE_URL, timeout=30, trust_env=False)
+def installed_models(endpoint: str = OLLAMA_BASE_URL) -> dict[str, str]:
+    client = Client(host=endpoint, timeout=30, trust_env=False)
     try:
         return {entry.model: entry.digest for entry in client.list().models
                 if entry.model and entry.digest}
@@ -84,7 +87,22 @@ def _create_table(connection) -> None:
     )
 
 
-def qualified_model(library: DocumentLibrary) -> tuple[str, int]:
+def qualified_model(library: DocumentLibrary, *, processing_config: dict | None = None) -> tuple[str, int]:
+    if processing_config is not None:
+        from document_settings import fingerprint
+        config = processing_config
+        with closing(library.connect()) as connection:
+            table = connection.execute("SELECT name FROM sqlite_master WHERE name='processing_vision_qualification'").fetchone()
+            row = connection.execute("SELECT * FROM processing_vision_qualification WHERE id=1").fetchone() if table else None
+        key = fingerprint({"suite": "mixed-documents-v1", "task": config["tasks"]["vision"],
+                           "endpoint": config["endpoint"], "accuracy": config["validation"]["qualification_accuracy"]})
+        if row is None or row["profile"] != key:
+            raise DocumentQueryError("Configured vision settings are unqualified. Run qualification from Settings.")
+        canonical = row["model"] if ":" in row["model"].rsplit("/", 1)[-1] else row["model"] + ":latest"
+        available = installed_models(config["endpoint"])
+        if (available.get(row["model"]) or available.get(canonical)) != row["digest"]:
+            raise DocumentQueryError("Qualified vision model changed. Run qualification again.")
+        return row["model"], row["correct"]
     with closing(library.connect()) as connection, connection:
         _create_table(connection)
         row = connection.execute(
@@ -103,7 +121,9 @@ def qualified_model(library: DocumentLibrary) -> tuple[str, int]:
     return row["model"], row["correct"]
 
 
-def qualify(library: DocumentLibrary) -> dict:
+def qualify(library: DocumentLibrary, *, processing_config: dict | None = None) -> dict:
+    if processing_config is not None:
+        return qualify_processing(library, processing_config)
     cases = fixtures()
     if len(cases) != TOTAL_FIELDS:
         raise RuntimeError("Visual benchmark fixture count is invalid.")
@@ -144,3 +164,79 @@ def qualify(library: DocumentLibrary) -> dict:
                     "selected_model": model, "results": results}
     return {"suite": SUITE, "minimum_correct": MIN_CORRECT, "selected_model": None,
             "results": results}
+
+
+def qualify_processing(library: DocumentLibrary, config: dict) -> dict:
+    from document_settings import fingerprint
+    cases = fixtures()
+    for text, question, expected in [
+        ("RECEIPT\\nSubtotal: 10.00\\nTax: 2.50\\nTotal: 12.50", "What is the total?", "12.50"),
+        ("BANK STATEMENT\\nOpening balance: 90.00\\nDeposit: 10.00\\nClosing balance: 100.00",
+         "What is the closing balance?", "100.00"),
+        ("TAX RECORD\\nTax year: 2025\\nWages: 1200.00", "What are the wages?", "1200.00"),
+        ("LEASE\\nDeposit: 250.00\\nRent: 1000.00 monthly", "What is the deposit?", "250.00"),
+        ("WILL\\nBeneficiary: Example Beneficiary", "Who is the beneficiary?", "Example Beneficiary"),
+        ("DEVICE MANUAL\\nInput voltage: 12 V\\nDisconnect before cleaning.",
+         "What is the input voltage?", "12 V"),
+    ]:
+        image = Image.new("RGB", (1000, 600), "white")
+        draw = ImageDraw.Draw(image)
+        draw.multiline_text((40, 40), text.replace("\\n", "\n"), fill="black", font=ImageFont.load_default(size=32))
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        image.close()
+        cases.append((output.getvalue(), question + " Return only the requested value.", expected))
+    blank = Image.new("RGB", (600, 400), "white")
+    output = io.BytesIO()
+    blank.save(output, format="PNG")
+    blank.close()
+    cases.append((output.getvalue(), "What is the total on this page?", "__unreadable__"))
+    available = installed_models(config["endpoint"])
+    model = config["tasks"]["vision"]["model"]
+    canonical = model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+    digest = available.get(model) or available.get(canonical)
+    if digest is None:
+        raise DocumentQueryError("Configured vision model is not installed; no download was attempted.")
+    client = Client(host=config["endpoint"], timeout=10, trust_env=False)
+    try:
+        if "vision" not in (client.show(model).capabilities or []):
+            raise DocumentQueryError("Configured model does not advertise vision capability.")
+    finally:
+        client.close()
+    key = fingerprint({"suite": "mixed-documents-v1", "task": config["tasks"]["vision"],
+                       "endpoint": config["endpoint"], "accuracy": config["validation"]["qualification_accuracy"]})
+    with closing(library.connect()) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS processing_vision_qualification "
+                           "(id INTEGER PRIMARY KEY CHECK(id=1),model TEXT,digest TEXT,profile TEXT,correct INTEGER,total INTEGER)")
+        connection.execute("DELETE FROM processing_vision_qualification")
+    correct, invalid = 0, 0
+    for index, (image, question, expected) in enumerate(cases, 1):
+        check_cancelled()
+        report_progress(f"Mixed-document vision qualification: {index}/{len(cases)}")
+        try:
+            answers = asyncio.run(review_images(question, [image], model, processing_config=config))
+        except VisionResponseError:
+            invalid += 1
+            continue
+        if expected == "__unreadable__":
+            matched = bool(answers[0]["uncertainty"].strip()
+                           and re.search(r"\b(?:not|no|unknown|unreadable)\b", answers[0]["answer"], re.I)
+                           and not re.search(r"\d", answers[0]["answer"]))
+        else:
+            matched = (amount_matches(answers[0]["answer"], expected) if re.fullmatch(r"\d+\.\d{2}", expected)
+                       else answers[0]["answer"].strip().casefold() == expected.casefold())
+        correct += int(matched)
+    minimum = math.ceil(len(cases) * config["validation"]["qualification_accuracy"])
+    passed = correct >= minimum
+    if passed:
+        unchanged = installed_models(config["endpoint"])
+        if (unchanged.get(model) or unchanged.get(canonical)) != digest:
+            raise DocumentQueryError("Model changed during qualification; no result saved.")
+        with closing(library.connect()) as connection, connection:
+            connection.execute("INSERT INTO processing_vision_qualification VALUES (1,?,?,?,?,?)",
+                               (model, digest, key, correct, len(cases)))
+    return {"suite": "mixed-documents-v1", "minimum_correct": minimum,
+            "selected_model": model if passed else None,
+            "results": [{"model": model, "correct": correct, "total": len(cases), "invalid": invalid,
+                         "status": "passed" if passed else "failed"}],
+            "scope": "Synthetic fields only; not financial/legal accuracy certification."}
