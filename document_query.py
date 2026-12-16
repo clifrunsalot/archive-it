@@ -64,6 +64,14 @@ UNSCOPED_ACTIVITY_TIMELINE = re.compile(r"""
         )
     )+[.!?]?
 """, re.IGNORECASE | re.VERBOSE)
+QUIZ_REPORT_REQUEST = re.compile(r"""
+    (?:\#{1,6}\s+)?
+    (?:generate|create|make)\s+a\s+(?:list|report)\s+per\s+quiz[.;]\s*
+    (?:the\s+(?:list|report)\s+should\s+contain|include)\s+
+    (?:count\s+in\s+quiz|(?:total\s+)?question\s+count|(?:the\s+)?total\s+number\s+of\s+questions),
+    \s*(?:count|number)\s+of\s+math[-\s]related\s+questions,?\s+and\s+
+    (?:the\s+)?names\s+of\s+generic\s+prescription\s+drugs\s+referenced[.!?]?
+""", re.IGNORECASE | re.VERBOSE)
 INTENTS = (
     "search", "explain", "extract_fact", "summarize", "compare", "enumerate",
     "aggregate", "advice", "clarify", "reformat",
@@ -71,7 +79,7 @@ INTENTS = (
 )
 SUPPORTED = {
     "search", "explain", "extract_fact", "reformat", "summarize", "compare",
-    "enumerate", "timeline",
+    "enumerate", "timeline", "quiz_report",
 }
 PLAN_SCHEMA = {
     "type": "object",
@@ -331,6 +339,12 @@ class QuerySession:
         question = validate_question(question, self.limit)
         if presentation is not None and presentation not in FORMATS:
             raise DocumentQueryError("Unknown presentation format.")
+        if QUIZ_REPORT_REQUEST.fullmatch(question):
+            return QueryPlan(
+                "quiz_report", question, self.document_ids,
+                presentation or "prose",
+                None if self.document_ids else "Select the quizzes to review.", [],
+            )
         if self.document_ids and UNSCOPED_ACTIVITY_TIMELINE.fullmatch(question):
             LOGGER.info("Explicit activity timeline planned from selection selected_documents=%d",
                         len(self.document_ids))
@@ -547,9 +561,11 @@ class QuerySession:
                 search_questions = [question.strip()]
             else:
                 search_questions = [question.strip(), *search_questions]
-        if plan.intent in ("summarize", "compare", "enumerate", "timeline"):
+        if plan.intent in ("summarize", "compare", "enumerate", "timeline", "quiz_report"):
             from document_synthesis import synthesize
-            operation_model = self.enumeration_model if plan.intent == "enumerate" else self.model
+            operation_model = (
+                self.enumeration_model if plan.intent in ("enumerate", "quiz_report") else self.model
+            )
             config = self.search.processing_config
             preparation = config["preparation"] if config else {}
             timeline_temperature = (

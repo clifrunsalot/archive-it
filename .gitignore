@@ -21,6 +21,7 @@ logs/
 *.[rR][tT][fF]
 *.[oO][dD][tT]
 *.[tT][xX][tT]
+!/reference/quiz_us_rx_names.txt
 !requirements.txt
 *.[cC][sS][vV]
 *.[tT][sS][vV]

@@ -1772,7 +1772,7 @@ def synthesize(
     max_prompt_bytes: int | None = None, max_batches: int | None = None,
     max_documents: int | None = None, temperature: float | None = None,
 ) -> AnswerResult:
-    if operation not in ("summarize", "compare", "enumerate", "timeline"):
+    if operation not in ("summarize", "compare", "enumerate", "timeline", "quiz_report"):
         raise DocumentQueryError("Unknown whole-document operation.")
     if (temperature is not None
             and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))
@@ -1801,7 +1801,10 @@ def synthesize(
         model_profile = json.dumps(base_model.model_dump(mode="json", exclude={
             "callbacks", "metadata", "tags",
         }), sort_keys=True)
-        reasoning = operation not in ("enumerate", "timeline") and model.model.split(":")[0] == "deepseek-r1"
+        reasoning = (
+            operation not in ("enumerate", "timeline", "quiz_report")
+            and model.model.split(":")[0] == "deepseek-r1"
+        )
         final_model = base_model.bind(reasoning=reasoning, format=FINAL_SCHEMA)
         model = base_model.bind(reasoning=reasoning, format=(
             INVENTORY_SCHEMA if operation == "enumerate" else OUTPUT_SCHEMA
@@ -1870,6 +1873,12 @@ def synthesize(
             } for snapshot in snapshots],
         })
     run = SynthesisRun(library, profile, max_seconds, max_calls, log_prompts=log_prompts)
+    if operation == "quiz_report":
+        from document_quiz import quiz_report
+        return quiz_report(
+            library, snapshots, evidence, model, run, used_model=used_model,
+            max_prompt_bytes=max_prompt_bytes, max_batches=max_batches,
+        )
     stage = (
         "Enumerate matching items from every supplied passage."
         if operation == "enumerate" else

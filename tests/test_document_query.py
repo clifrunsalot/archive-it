@@ -512,6 +512,77 @@ def test_ordered_question_uses_full_document_synthesis_not_focused_retrieval(
     answer.assert_not_called()
 
 
+QUIZ_REPORT_QUESTION = (
+    "generate a list per quiz. the list should contain count in quiz, count of "
+    "math-related questions, and the names of generic prescription drugs referenced."
+)
+
+
+def test_quiz_report_keeps_counts_and_names_separate_without_retrieval(session, tmp_path):
+    service, planner, answer, _ = session
+    sources = {
+        "first-quiz.txt": (
+            "Question 1\nQuestion 2\nQuestion 3\nQuestion 4\n"
+            "Which drug is referenced?\nSelect one:\nA. Sevelamer\nB. Claritin\n"
+            "C. acetaminophen\nD. Flomax\n"
+            "Sevelamer is the generic name for Renagel. Sodium is an ion.\n"
+            "The correct answer is: sevelamer\n"
+            "What is 4 divided by 2?\nSelect one:\nA. 2\n"
+            "The correct answer is: 2\n"
+            "In 2012, the agency approved which treatment?\nSelect one:\nA. Wound dressing\n"
+            "The correct answer is: Wound dressing\n"
+            "If symptoms persist longer than _____, seek care.\nSelect one:\nA. Two weeks\n"
+            "The correct answer is: Two weeks"
+        ),
+        "second-quiz.txt": (
+            "Question 1\nWhich drug is referenced?\nSelect one:\nA. Allopurinol\n"
+            "The generic name for Valtrex is valacyclovir.\n"
+            "The correct answer is: allopurinol"
+        ),
+        "broken-quiz.txt": "Question 1\nQuestion 2\nUnreadable questions",
+    }
+    identifiers = []
+    for filename, text in sources.items():
+        path = tmp_path / filename
+        path.write_text(text)
+        identifiers.append(service.search.library.ingest(path))
+    service.select(identifiers)
+
+    def classify(prompt):
+        questions = json.loads(prompt.to_messages()[-1].content.split("(JSON):\n")[1])
+        assert [item["id"] for item in questions] == [2]
+        return AIMessage(content=json.dumps({
+            "status": "findings",
+            "findings": [{
+                "id": item["id"],
+                "math": "yes" if "divided" in item["stem"] else "no",
+            } for item in questions],
+        }))
+
+    service.enumeration_model = RunnableLambda(classify)
+    result = service.execute(QUIZ_REPORT_QUESTION)
+
+    assert "- first-quiz.txt: 4 questions; 1 math-related; generic prescription drugs: sevelamer." in result
+    assert (
+        "- second-quiz.txt: 1 question; 0 math-related; "
+        "generic prescription drugs: allopurinol, valacyclovir."
+    ) in result
+    assert "- broken-quiz.txt: Question count, math count, and drug names unavailable." in result
+    assert service.previous_result is not None
+    assert not service.previous_result.coverage["all_extracted_text_processed"]
+    planner.assert_not_called()
+    answer.assert_not_called()
+    service.search.embedding.embed_query.assert_not_called()
+
+
+def test_quiz_review_rejects_missing_question_classification():
+    from document_answers import SynthesisValidationError
+    from document_quiz import parse_quiz_batch
+
+    with pytest.raises(SynthesisValidationError, match="missing_quiz_question_classification"):
+        parse_quiz_batch('{"status":"findings","findings":[]}', {1})
+
+
 @pytest.mark.parametrize("question", [
     "List all amenities in order to compare them",
     "List all fees in chronological order",

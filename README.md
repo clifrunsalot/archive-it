@@ -222,6 +222,13 @@ comparisons run with thinking off except on DeepSeek-R1.
 When a focused answer has no supporting evidence, the result reports how many
 excerpts were reviewed and offers a whole-document review when the selection is
 within the configured limit.
+For selected numbered multiple-choice quiz exports, ask: **Generate a list per
+quiz. Include question count, count of math-related questions, and names of
+generic prescription drugs referenced.** The app reviews the saved quiz text
+instead of retrieved excerpts. If it cannot reconcile the question structure,
+it reports the fields as unavailable. The configured model reviews stems with
+calculation cues, and drug names are matched against a bundled US FDA reference
+with no external lookup. Verify results against the original quiz.
 Full reviews use archive-configured time, call, batch, and document limits;
 repeat the same request to resume validated work. Even a complete text scan is
 not a guarantee that the model found every relevant item. Summaries,

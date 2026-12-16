@@ -1101,6 +1101,22 @@ item-review batches returned `no_relevant_evidence` for a chronological
 activities request, while a summary of the same text produced an ordered answer.
 Structured activity review uses the Answer task model with thinking disabled.
 
+An explicit per-quiz request for total questions, math-related questions, and
+generic prescription drug names uses `quiz_report`, not passage retrieval.
+It requires selected documents and recognizes numbered quiz-review exports
+with choice and correct-answer markers. The question count is reconciled
+against the numbered markers. Stems with calculation or conversion cues are
+classified by the Preparation model with thinking off; missing stems are
+marked unclear. The model does not supply drug names. Drug names are matched
+as written against the bundled US FDA Orange Book and Purple Book vocabulary
+(prescription ingredients and proper biologic names; ingredients listed as OTC
+are excluded). Salt-free matches require the quiz to explicitly identify the
+short name as generic. The reference does not infer a generic
+name from a brand or establish clinical context. Rebuild the public vocabulary
+with `python scripts/build_quiz_drug_reference.py`; queries perform no reference
+downloads. Neither math classification nor the completeness of partially
+extracted PDFs is verified.
+
 When an enumeration finds no items, the answer names the source file (coverage
 `documents[].filename`; older saved runs fall back to the document ID). The
 browser shows **Summarize instead** when `coverage.operation` is `enumerate`
